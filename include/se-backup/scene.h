@@ -1,0 +1,15 @@
+#ifndef SE_SCENE_H
+#define SE_SCENE_H
+#include "se/types.h"
+
+typedef struct {
+    bool (*save)(World *,const char *);
+    World *(*load)(const char *);
+} SceneModule;
+extern const SceneModule scene;
+typedef struct {
+    bool (*save)(World *,Entity,const char *);
+    Entity (*spawn)(World *,const char *,SETransform);
+} PrefabModule;
+extern const PrefabModule prefab;
+#endif

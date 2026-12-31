@@ -1,0 +1,195 @@
+#include "se/engine.h"
+#include "raymath.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#define CHECK(x) do { if(!(x)) { fprintf(stderr,"Failed line %d: %s\n",__LINE__,#x); return 1; } } while(0)
+typedef struct { int begin,end,triggerBegin,triggerEnd; } Events;
+static void OnEvent(World *w,ContactEvent e,void *user) {
+    (void)w; Events *v=user;
+    if(e.type==CONTACT_BEGIN) v->begin++;
+    if(e.type==CONTACT_END) v->end++;
+    if(e.type==TRIGGER_BEGIN) v->triggerBegin++;
+    if(e.type==TRIGGER_END) v->triggerEnd++;
+}
+static Entity Make(World *w,Shape shape,BodySpec body,Vector3 p,Vector3 scale) {
+    ObjectSpec s=ObjectDefaults(); s.body=body; s.transform.position=p; s.transform.scale=scale;
+    if(shape==SE_SPHERE) return create.sphere(w,s);
+    if(shape==SE_CAPSULE) return create.capsule(w,s);
+    if(shape==SE_CYLINDER) return create.cylinder(w,s);
+    return create.cube(w,s);
+}
+int main(void) {
+    World *w=WorldCreate(); CHECK(w);
+    WorldGravity(w,(Vector3){0,0,0});
+    Events events={0}; WorldEvents(w,OnEvent,&events);
+    Entity floor=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){0,-1,0},(Vector3){10,1,10});
+    BodySpec sensor=StaticBody(SE_CUBE); sensor.trigger=true; sensor.layer=2;
+    Entity trigger=Make(w,SE_CUBE,sensor,(Vector3){0,2,0},(Vector3){2,2,2});
+    Entity ball=Make(w,SE_SPHERE,DynamicBody(SE_SPHERE,2),(Vector3){0,2,0},(Vector3){1,1,1});
+    CHECK(floor && trigger && ball);
+    WorldStep(w,1.0f/60);
+    CHECK(events.triggerBegin>0);
+    SETransform t=transform.local(w,ball); t.position=(Vector3){4,3,0};
+    CHECK(transform.set(w,ball,t)); WorldStep(w,1.0f/60);
+    CHECK(events.triggerEnd>0);
+    if(PhysicsSupportsExtended()) {
+        CHECK(PhysicsGetSubsteps(w)==4);
+        CHECK(!PhysicsSetSubsteps(w,0) && PhysicsSetSubsteps(w,6));
+        Entity hits[8]={0};
+        CHECK(PhysicsOverlapSphere(w,(Vector3){0,2,0},0.5f,2,hits,8)==1 && hits[0]==trigger);
+        PhysicsQueryFilter solids={~0u,false}, all={~0u,true};
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){4,3,0},0.5f,solids,hits,8)==1 && hits[0]==ball);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){0,2,0},0.5f,all,hits,8)==1 && hits[0]==trigger);
+        CHECK(PhysicsOverlapBox(w,(Vector3){0,2,0},(Vector3){0.5f,0.5f,0.5f},(Vector3){0},all,hits,8)==1 && hits[0]==trigger);
+        CHECK(PhysicsOverlapCapsule(w,(Vector3){4,3,0},0.35f,0.5f,(Vector3){0,1,0},solids,hits,8)==1);
+        RayHit hit;
+        CHECK(PhysicsCastSphere(w,(Vector3){3,3,0},0.25f,(Vector3){3,0,0},1,&hit) && hit.entity==ball);
+        CHECK(PhysicsCastBox(w,(Vector3){3,3,0},(Vector3){0.2f,0.2f,0.2f},(Vector3){0},(Vector3){3,0,0},solids,&hit) && hit.entity==ball);
+        CHECK(PhysicsCastCapsule(w,(Vector3){3,3,0},0.2f,0.2f,(Vector3){0,1,0},(Vector3){3,0,0},solids,&hit) && hit.entity==ball);
+        CHECK(!PhysicsCastSphere(w,(Vector3){3,3,0},0.25f,(Vector3){3,0,0},2,&hit));
+        Vector3 hull[8]={{-1,0,-1},{1,0,-1},{1,0,1},{-1,0,1},{0,2,0},{0,2,0.01f},{0.01f,2,0},{-0.01f,2,0}};
+        CHECK(PhysicsAddConvexHull(w,floor,hull,8,(Vector3){20,0,0}));
+        Entity compound=Make(w,SE_SPHERE,DynamicBody(SE_SPHERE,2),(Vector3){30,10,0},(Vector3){1,1,1});
+        CHECK(compound);
+        ColliderID box=PhysicsAddBoxCollider(w,compound,(Vector3){0.5f,0.5f,0.5f},(Vector3){3,0,0},(Vector3){0,25,0});
+        ColliderID sphere=PhysicsAddSphereCollider(w,compound,0.5f,(Vector3){-3,0,0});
+        ColliderID capsulePart=PhysicsAddCapsuleCollider(w,compound,0.3f,0.5f,(Vector3){0,0,3},(Vector3){90,0,0});
+        Vector3 tetra[4]={{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0,0.5f,-0.5f},{0,0,0.5f}};
+        ColliderID convex=PhysicsAddConvexCollider(w,compound,tetra,4,(Vector3){0,0,-3},(Vector3){0});
+        CHECK(box && sphere && capsulePart && convex);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){33,10,0},0.2f,solids,hits,8)==1 && hits[0]==compound);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){27,10,0},0.2f,solids,hits,8)==1 && hits[0]==compound);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){30,10,3},0.2f,solids,hits,8)==1 && hits[0]==compound);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){30,10,-3},0.2f,solids,hits,8)==1 && hits[0]==compound);
+        PhysicsColliderInfo sensorInfo={0}; sensorInfo.type=PHYSICS_COLLIDER_SPHERE;
+        sensorInfo.radius=0.45f; sensorInfo.localOffset=(Vector3){0,0,5}; sensorInfo.materialOverride=true;
+        sensorInfo.trigger=true; sensorInfo.layer=4; sensorInfo.mask=~0u; sensorInfo.friction=0.2f; sensorInfo.restitution=0.1f;
+        ColliderID sensorPart=PhysicsAddColliderInfo(w,compound,&sensorInfo); CHECK(sensorPart);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){30,10,5},0.2f,solids,hits,8)==0);
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){30,10,5},0.2f,all,hits,8)==1 && hits[0]==compound);
+        CHECK(PhysicsSetMass(w,compound,12.0f) && fabsf(PhysicsGetMass(w,compound)-12.0f)<0.01f);
+        Entity terrain=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){50,0,0},(Vector3){1,1,1}); CHECK(terrain);
+        Vector3 meshVertices[4]={{-2,0,-2},{2,0,-2},{2,0,2},{-2,0,2}};
+        uint32_t meshIndices[6]={0,2,1,0,3,2};
+        ColliderID mesh=PhysicsAddTriangleMeshCollider(w,terrain,meshVertices,4,meshIndices,6,(Vector3){1,1,1}); CHECK(mesh);
+        CHECK(PhysicsCastSphere(w,(Vector3){51.5f,3,0},0.1f,(Vector3){0,-4,0},~0u,&hit) && hit.entity==terrain);
+        Entity heightTerrain=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){60,0,0},(Vector3){1,1,1}); CHECK(heightTerrain);
+        float heights[9]={0,0.1f,0,0.1f,0.2f,0.1f,0,0.1f,0};
+        ColliderID height=PhysicsAddHeightFieldCollider(w,heightTerrain,heights,3,3,(Vector3){1,1,1}); CHECK(height);
+        CHECK(PhysicsRemoveCollider(w,terrain,mesh) && PhysicsRemoveCollider(w,heightTerrain,height));
+        CHECK(PhysicsRemoveCollider(w,compound,box));
+        CHECK(!PhysicsRemoveCollider(w,compound,box));
+        CHECK(PhysicsOverlapSphereFiltered(w,(Vector3){33,10,0},0.2f,solids,hits,8)==0);
+        CHECK(PhysicsRemoveCollider(w,compound,sphere));
+        CHECK(PhysicsRemoveCollider(w,compound,capsulePart));
+        CHECK(PhysicsRemoveCollider(w,compound,convex));
+        CHECK(PhysicsRemoveCollider(w,compound,sensorPart));
+        JointDrive drive={0};
+        JointID hinge=PhysicsHingeJoint(w,floor,ball,(Vector3){4,3,0},(Vector3){0,0,1},drive);
+        CHECK(hinge); PhysicsRemoveJoint(w,hinge);
+        JointID slider=PhysicsSliderJoint(w,floor,ball,(Vector3){4,3,0},(Vector3){1,0,0},drive);
+        CHECK(slider); PhysicsRemoveJoint(w,slider);
+        JointID fixed=PhysicsFixedJoint(w,floor,ball,(Vector3){4,3,0});
+        CHECK(fixed);
+        entity.destroy(w,ball);
+        PhysicsRemoveJoint(w,fixed);
+        ObjectSpec rotated=ObjectDefaults();
+        rotated.body=DynamicBody(SE_CUBE,1);
+        rotated.transform.position=(Vector3){0,20,0};
+        rotated.transform.rotation=(Vector3){23,41,-17};
+        Entity turn=create.cube(w,rotated); CHECK(turn);
+        WorldStep(w,1.0f/60);
+        Vector3 after=transform.local(w,turn).rotation;
+        Matrix beforeM=MatrixRotateXYZ(Vector3Scale(rotated.transform.rotation,DEG2RAD));
+        Matrix afterM=MatrixRotateXYZ(Vector3Scale(after,DEG2RAD));
+        Vector3 u=Vector3Transform((Vector3){1,0,0},beforeM);
+        Vector3 v=Vector3Transform((Vector3){1,0,0},afterM);
+        CHECK(Vector3Distance(u,v)<0.001f);
+        Entity cylinder=Make(w,SE_CYLINDER,StaticBody(SE_CYLINDER),(Vector3){12,3,0},(Vector3){2,3,2});
+        Entity capsule=Make(w,SE_CAPSULE,StaticBody(SE_CAPSULE),(Vector3){16,3,0},(Vector3){1,3,1});
+        CHECK(cylinder && capsule);
+        RayHit shapeHit;
+        CHECK(physics.raycast(w,(Vector3){12,8,0},(Vector3){0,-1,0},10,~0u,&shapeHit) && shapeHit.entity==cylinder);
+        CHECK(physics.raycast(w,(Vector3){16,8,0},(Vector3){0,-1,0},10,~0u,&shapeHit) && shapeHit.entity==capsule);
+        SETransform resized=transform.local(w,cylinder);
+        resized.scale=(Vector3){3,4,3}; CHECK(transform.set(w,cylinder,resized));
+        CHECK(physics.raycast(w,(Vector3){12,8,0},(Vector3){0,-1,0},10,~0u,&shapeHit));
+        CHECK(fabsf(shapeHit.point.y-5)<0.1f);
+        WorldStep(w,1.0f/60);
+    }
+    WorldDestroy(w);
+    w=WorldCreate(); CHECK(w);
+    Entity ground=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){0,-0.5f,0},(Vector3){20,1,20});
+    Entity box=Make(w,SE_CUBE,DynamicBody(SE_CUBE,1),(Vector3){0,3,0},(Vector3){1,1,1});
+    CHECK(ground && box);
+    for(int i=0;i<180;i++) WorldStep(w,1.0f/60);
+    PhysicsContact contacts[16];
+    CHECK(PhysicsGetContacts(w,contacts,16)>0);
+    PhysicsImpact impacts[16];
+    if(PhysicsSupportsExtended()) {
+        int impactCount=PhysicsGetImpacts(w,impacts,16); CHECK(impactCount>0);
+        bool appliedImpulse=false;
+        for(int i=0;i<impactCount;i++) if(impacts[i].normalImpulse>0) appliedImpulse=true;
+        CHECK(appliedImpulse);
+    } else CHECK(PhysicsGetImpacts(w,impacts,16)==0);
+    CHECK(fabsf(transform.position(w,box).y-0.5f)<0.15f);
+    PhysicsDiagnostics diag=PhysicsGetDiagnostics(w);
+    if(PhysicsSupportsExtended()) CHECK(diag.bodyCount>=2 && diag.shapeCount>=2 && diag.contactPairs>0);
+    else CHECK(diag.bodyCount==0 && diag.shapeCount==0 && diag.contactPairs==0);
+    CHECK(diag.substeps==PhysicsGetSubsteps(w) && diag.workers==PhysicsGetWorkerCount(w));
+    CHECK(diag.stepMs>=0 && diag.collisionMs>=0 && diag.solverMs>=0 && diag.transformMs>=0);
+    WorldDestroy(w);
+    if(PhysicsSupportsExtended()) {
+        w=WorldCreate(); CHECK(w);
+        WorldGravity(w,(Vector3){0,0,0});
+        Entity anchor=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){0,0,0},(Vector3){0.5f,0.5f,0.5f});
+        Entity arm=Make(w,SE_CUBE,DynamicBody(SE_CUBE,1),(Vector3){0,2,0},(Vector3){0.5f,2,0.5f});
+        JointDrive motor={false,true,0,0,2,100};
+        CHECK(PhysicsHingeJoint(w,anchor,arm,(Vector3){0,0,0},(Vector3){0,0,1},motor));
+        for(int i=0;i<30;i++) WorldStep(w,1.0f/60);
+        CHECK(fabsf(PhysicsGetAngularVelocity(w,arm).z)>0.2f);
+        WorldDestroy(w);
+        w=WorldCreate(); CHECK(w);
+        WorldGravity(w,(Vector3){0,0,0});
+        anchor=Make(w,SE_CUBE,StaticBody(SE_CUBE),(Vector3){0,0,0},(Vector3){0.5f,0.5f,0.5f});
+        Entity slider=Make(w,SE_CUBE,DynamicBody(SE_CUBE,1),(Vector3){0,2,0},(Vector3){0.5f,0.5f,0.5f});
+        motor=(JointDrive){true,true,-1,1,2,100};
+        CHECK(PhysicsSliderJoint(w,anchor,slider,(Vector3){0,2,0},(Vector3){1,0,0},motor));
+        for(int i=0;i<60;i++) WorldStep(w,1.0f/60);
+        CHECK(transform.position(w,slider).x>0.5f && transform.position(w,slider).x<1.2f);
+        WorldDestroy(w);
+    }
+    w=WorldCreate(); CHECK(w);
+    create.cube(w,(ObjectSpec){.transform={{0,-0.5f,0},{0,0,0},{20,1,20}},.color=WHITE,.body=StaticBody(SE_CUBE)});
+    CharacterSpec cs={0.4f,1.8f,3.0f,5.0f,0.35f,0};
+    CharacterSpec invalidSlope=cs; invalidSlope.maxSlopeDegrees=90;
+    CHECK(!character.create(w,(Vector3){0,1,0},invalidSlope));
+    Entity feetPlayer=character.create_at_feet(w,(Vector3){5,3,0},cs); CHECK(feetPlayer);
+    Vector3 feet; CHECK(character.feet_position(w,feetPlayer,&feet));
+    CHECK(fabsf(feet.y-3.0f)<0.001f);
+    Entity player=character.create(w,(Vector3){0,0.92f,0},cs); CHECK(player);
+    for(int i=0;i<4;i++) character.move(w,player,(Vector3){0,0,0},false,1.0f/60);
+    CHECK(character.grounded(w,player));
+    for(int i=0;i<60;i++) character.move(w,player,(Vector3){1,0,0},false,1.0f/60);
+    CHECK(transform.position(w,player).x>2.0f);
+    Entity wall=create.cube(w,(ObjectSpec){.transform={{3.4f,1.0f,0},{0,0,0},{0.5f,2,6}},.color=WHITE,.body=StaticBody(SE_CUBE)});
+    for(int i=0;i<100;i++) character.move(w,player,(Vector3){1,0,0},false,1.0f/60);
+    CHECK(transform.position(w,player).x<3.1f);
+    entity.destroy(w,wall);
+    for(int i=0;i<60;i++) character.move(w,player,(Vector3){-1,0,0},false,1.0f/60);
+    Vector3 beforeJump=transform.position(w,player);
+    character.move(w,player,(Vector3){0,0,0},true,1.0f/60);
+    for(int i=0;i<20;i++) character.move(w,player,(Vector3){0,0,0},false,1.0f/60);
+    CHECK(transform.position(w,player).y>beforeJump.y+0.4f);
+    WorldDestroy(w);
+    CHECK(!WorldCreateWithPhysicsWorkers(0));
+    if(PhysicsSupportsExtended()) {
+        w=WorldCreateWithPhysicsWorkers(2); CHECK(w);
+        CHECK(PhysicsGetWorkerCount(w)==2);
+        WorldStep(w,1.0f/60);
+        WorldDestroy(w);
+    } else CHECK(!WorldCreateWithPhysicsWorkers(2));
+    printf("Physics integration tests passed (%s).\n",PhysicsBackendName());
+    return 0;
+}

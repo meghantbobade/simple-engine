@@ -1,0 +1,9 @@
+build/
+.deps/
+*.exe
+*.png
+vendor/r3d-v0.10.0.zip
+tools/glb/node_modules/
+vendor/r3d-0.10.0/examples/
+vendor/r3d-0.10.0/external/assimp/test/
+vendor/r3d-0.10.0/external/assimp/assimp/test/

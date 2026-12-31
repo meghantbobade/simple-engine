@@ -1,0 +1,77 @@
+#ifndef SE_ANIMATION_HUMAN_SKELETON_H
+#define SE_ANIMATION_HUMAN_SKELETON_H
+
+#include <stdbool.h>
+
+/* Canonical Simple Engine humanoid joint IDs and names.
+   This describes a naming/hierarchy contract; it does not create a skinned mesh. */
+typedef enum {
+    SE_HUMAN_JOINT_INVALID = -1,
+    SE_HUMAN_JOINT_ROOT = 0,
+    SE_HUMAN_JOINT_PELVIS,
+    SE_HUMAN_JOINT_SPINE_01,
+    SE_HUMAN_JOINT_SPINE_02,
+    SE_HUMAN_JOINT_SPINE_03,
+    SE_HUMAN_JOINT_NECK,
+    SE_HUMAN_JOINT_HEAD,
+    SE_HUMAN_JOINT_CLAVICLE_L,
+    SE_HUMAN_JOINT_UPPER_ARM_L,
+    SE_HUMAN_JOINT_LOWER_ARM_L,
+    SE_HUMAN_JOINT_HAND_L,
+    SE_HUMAN_JOINT_THUMB_01_L,
+    SE_HUMAN_JOINT_THUMB_02_L,
+    SE_HUMAN_JOINT_THUMB_03_L,
+    SE_HUMAN_JOINT_INDEX_01_L,
+    SE_HUMAN_JOINT_INDEX_02_L,
+    SE_HUMAN_JOINT_INDEX_03_L,
+    SE_HUMAN_JOINT_MIDDLE_01_L,
+    SE_HUMAN_JOINT_MIDDLE_02_L,
+    SE_HUMAN_JOINT_MIDDLE_03_L,
+    SE_HUMAN_JOINT_RING_01_L,
+    SE_HUMAN_JOINT_RING_02_L,
+    SE_HUMAN_JOINT_RING_03_L,
+    SE_HUMAN_JOINT_PINKY_01_L,
+    SE_HUMAN_JOINT_PINKY_02_L,
+    SE_HUMAN_JOINT_PINKY_03_L,
+    SE_HUMAN_JOINT_CLAVICLE_R,
+    SE_HUMAN_JOINT_UPPER_ARM_R,
+    SE_HUMAN_JOINT_LOWER_ARM_R,
+    SE_HUMAN_JOINT_HAND_R,
+    SE_HUMAN_JOINT_THUMB_01_R,
+    SE_HUMAN_JOINT_THUMB_02_R,
+    SE_HUMAN_JOINT_THUMB_03_R,
+    SE_HUMAN_JOINT_INDEX_01_R,
+    SE_HUMAN_JOINT_INDEX_02_R,
+    SE_HUMAN_JOINT_INDEX_03_R,
+    SE_HUMAN_JOINT_MIDDLE_01_R,
+    SE_HUMAN_JOINT_MIDDLE_02_R,
+    SE_HUMAN_JOINT_MIDDLE_03_R,
+    SE_HUMAN_JOINT_RING_01_R,
+    SE_HUMAN_JOINT_RING_02_R,
+    SE_HUMAN_JOINT_RING_03_R,
+    SE_HUMAN_JOINT_PINKY_01_R,
+    SE_HUMAN_JOINT_PINKY_02_R,
+    SE_HUMAN_JOINT_PINKY_03_R,
+    SE_HUMAN_JOINT_THIGH_L,
+    SE_HUMAN_JOINT_CALF_L,
+    SE_HUMAN_JOINT_FOOT_L,
+    SE_HUMAN_JOINT_TOE_L,
+    SE_HUMAN_JOINT_THIGH_R,
+    SE_HUMAN_JOINT_CALF_R,
+    SE_HUMAN_JOINT_FOOT_R,
+    SE_HUMAN_JOINT_TOE_R,
+    SE_HUMAN_JOINT_COUNT
+} SEHumanJoint;
+
+typedef struct {
+    SEHumanJoint joint;
+    const char *name;
+    SEHumanJoint parent;
+} SEHumanJointInfo;
+
+unsigned se_human_skeleton_joint_count(void);
+bool se_human_skeleton_joint_info(SEHumanJoint joint,SEHumanJointInfo *out);
+/* Exact, case-sensitive lookup. Returns SE_HUMAN_JOINT_INVALID when absent. */
+SEHumanJoint se_human_skeleton_find_joint(const char *name);
+
+#endif
