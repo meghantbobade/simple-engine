@@ -14,6 +14,7 @@ typedef struct {
     int substeps, workers;
 } PhysicsDiagnostics;
 typedef struct { Entity entity; Vector3 point, normal; float distance; } RayHit;
+typedef struct { uint32_t layerMask; bool includeTriggers; Entity ignoreEntity; } PhysicsQueryFilter;
 typedef uint32_t ColliderID;
 typedef enum { CONTACT_BEGIN, CONTACT_END, TRIGGER_BEGIN, TRIGGER_END } EventType;
 typedef struct { EventType type; Entity a,b; } ContactEvent;
@@ -79,7 +80,7 @@ JointID PhysicsFixedJoint(World *,Entity,Entity,Vector3 anchor);
 /* Results are world-local entities. Overlap order is unspecified. */
 int PhysicsOverlapSphere(World *,Vector3 center,float radius,uint32_t mask,Entity *out,int capacity);
 bool PhysicsCastSphere(World *,Vector3 center,float radius,Vector3 translation,uint32_t mask,RayHit *out);
-typedef struct { uint32_t layerMask; bool includeTriggers; } PhysicsQueryFilter;
+bool PhysicsCastSphereFiltered(World *,Vector3 center,float radius,Vector3 translation,PhysicsQueryFilter,RayHit *out);
 typedef enum { PHYSICS_COLLIDER_BOX, PHYSICS_COLLIDER_SPHERE, PHYSICS_COLLIDER_CAPSULE, PHYSICS_COLLIDER_CONVEX } PhysicsColliderType;
 typedef struct {
     ColliderID id;

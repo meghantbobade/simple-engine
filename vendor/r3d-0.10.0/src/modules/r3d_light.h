@@ -31,6 +31,8 @@ static const int R3D_LIGHT_SHADOW_SIZE[] = {
 /* Directional shadow resolution can be selected by the host before its first
  * shadow layer is allocated. Spot/omni maps remain at their configured sizes. */
 extern int R3D_LIGHT_DIR_SHADOW_SIZE;
+extern int R3D_LIGHT_DIR_CASCADE_COUNT;
+extern float R3D_LIGHT_DIR_CASCADE_SPLIT;
 static inline int r3d_light_shadow_size(R3D_LightType type)
 {
     return type == R3D_LIGHT_DIR ? R3D_LIGHT_DIR_SHADOW_SIZE : R3D_LIGHT_SHADOW_SIZE[type];
@@ -63,7 +65,9 @@ typedef struct {
     BoundingBox aabb;           // AABB in world space of the light volume
 
     r3d_light_state_t state;    // Contains the current state useful for the update
-    int shadowLayer;            // Shadow map layer index, -1 if no shadow
+    int shadowLayer;            // First shadow layer; -1 if no shadow
+    int shadowLayers[2];        // Directional cascade layers (or layer 0 for other lights)
+    float cascadeSplit;         // Camera view-space cascade split
 
     Vector3 color;
     Vector3 position;           // Light position (spot/omni)

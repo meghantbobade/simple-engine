@@ -2,6 +2,10 @@
 
 ## Start here
 
+The public game API remains C. v5.16 begins moving ownership into private C++
+internals; game code should continue to include `se/engine.h` and use the build
+scripts. See [the OOP migration note](OOP_MIGRATION.md) for the current boundary.
+
 Use `se/engine.h` for normal game code. It includes the smaller public
 headers. Include individual headers when a module only needs a narrow API.
 Keep game code in `examples/` or a separate project.

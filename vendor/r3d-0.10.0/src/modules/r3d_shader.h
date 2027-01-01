@@ -541,6 +541,10 @@ typedef struct {
     alignas(4) float shadowSlopeBias;
     alignas(4) int32_t shadowLayer;
     alignas(4) int32_t type;
+    alignas(16) Matrix viewProj2;
+    alignas(4) float cascadeSplit;
+    alignas(4) int32_t shadowLayer2;
+    alignas(4) int32_t cascadeCount;
 } r3d_shader_block_light_t;
 
 typedef struct {

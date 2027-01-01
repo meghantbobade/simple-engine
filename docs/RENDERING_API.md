@@ -1,6 +1,6 @@
 # Rendering API: Reusable Materials, Shaders, and Lights
 
-This page describes the R3D-backed renderer API in v5.11. Handles are owned by a `Renderer`, must not be reused after release, and must be released before `RenderDestroy`.
+This page describes the R3D-backed renderer API in v5.20. Handles are owned by a `Renderer`, must not be reused after release, and must be released before `RenderDestroy`. See [Stylized Shaders and Rendering](STYLIZED_SHADERS_AND_RENDERING.md) for the v5.20 shader kit, SSR controls, texture behavior, and GLB override APIs.
 
 ## Reusable materials
 
@@ -21,7 +21,7 @@ RenderMaterialSetSpec(renderer, variant, changed);
 RenderBindMaterialInstance(renderer, world, objectC, variant);
 ```
 
-The material handle stores a reusable `MaterialSpec`. Clones copy its material settings and can be changed independently. `RenderMaterialSave` and `RenderMaterialLoad` use a text `.semat` file. It serializes base color, roughness, metallic, emission, renderer-loaded texture paths, and the source shader path. It rejects embedded GLB texture handles because those require a GLB asset reference to resolve.
+The material handle stores a reusable `MaterialSpec` and up to 32 custom shader uniform values. Clones copy both. `RenderMaterialSave` and `RenderMaterialLoad` use a text `.semat` file (version 4); the loader accepts versions 2 and 3 as well. It serializes base color, roughness, metallic, emission, normal scale, renderer-loaded base/normal/occlusion/emission texture paths, source shader path, and custom float/int/vector/sampler values. It rejects embedded GLB texture handles because those require a GLB asset reference to resolve.
 
 Use `RenderBindMaterial` when a short-lived `MaterialSpec` is enough. Use `RenderBindMaterialInstance` for shared named/loaded material state or independent shader uniforms. A binding is scoped to the world and entity handle.
 
@@ -57,7 +57,25 @@ RenderBindMaterialInstance(renderer, world, object, material);
 
 Supported setters are float, int, vec2, vec3, vec4, and texture sampler. R3D material aliases isolate uniform state for each material handle. Loading the same shader path returns the same source handle; release it only after all materials using it are released. The raylib fallback explicitly reports that R3D surface shaders are unsupported.
 
-`RenderModelDrawMaterial` draws a standalone model with a material handle. `RenderDrawGLBMaterial` applies the material to every primitive for one draw. The API does not yet select one specific imported GLB material for override.
+### Shader property metadata
+
+Put an optional UTF-8 text file beside the shader, using the shader filename plus `.seprops`. Each non-comment line contains 16 whitespace-separated fields:
+
+```text
+# type name label default-x default-y default-z default-w min-x min-y min-z min-w max-x max-y max-z max-w range|norange
+float u_gain Gain 1 0 0 0 0 0 0 0 10 0 0 0 range
+vec3 u_tint Tint 1 1 1 0 0 0 0 0 1 1 1 0 range
+```
+
+Types are `float`, `int`, `bool`, `vec2`, `vec3`, `vec4`, `color`, and `texture`. Labels are single tokens; use underscores for spaces. Vector values use the first two, three, or four numeric fields as appropriate. Texture metadata has no numeric default; set its sampler from code. `RenderSurfaceShaderPropertyCount` and `RenderSurfaceShaderPropertyGet` enumerate the declarations in file order. Metadata is optional, limited to 32 properties, and validated when loading or reloading a shader. Material creation applies the declared numeric defaults, and typed material setters clamp values to declared ranges. Texture metadata remains code-assigned.
+
+### Reloading during iteration
+
+`RenderReloadSurfaceShader(renderer, shader, &report)` recompiles the source file in place. The shader handle and material handles stay valid. Compilation happens before any live aliases are replaced; on failure, the old compiled shader and all existing materials remain active. On success, cached material uniform values are reapplied to fresh aliases, and metadata is re-read. Call reload from the application’s main/render thread after saving the shader. File watching is not automatic in this version. `RenderReport.message` gives a wrapper-level reason; R3D’s log contains driver/compiler diagnostics.
+
+The property metadata and reload APIs return no shader support on the raylib fallback; reload returns `false` with an unsupported-feature report.
+
+`RenderModelDrawMaterial` draws a standalone model with a material handle. `RenderDrawGLBMaterial` applies a material to every primitive for one draw. v5.20 adds `RenderDrawGLBWithMaterialSlotOverride` and `RenderDrawGLBWithPrimitiveOverride` for drawing the full imported asset while changing one material slot or primitive for that draw only.
 
 ## Lights and limits
 
@@ -84,12 +102,14 @@ The raylib fallback supports four dynamic local lights and no R3D surface shader
 
 ## Sun shadows and SSAO
 
-v5.11 exposes R3D's single directional shadow map and SSAO through `RenderSettings`. Both are off by default. The default directional shadow map is 1024 square; choose a power-of-two resolution from 256 to 8192 before the first shadow layer is allocated. Changing it after allocation requires destroying and recreating the renderer. Local point and spot lights remain unshadowed by default.
+v5.20 exposes R3D directional shadow maps and SSAO through `RenderSettings`. Both are off by default. The default directional shadow map resolution is 1024 square; choose a power-of-two resolution from 256 to 8192. One or two cascades are supported. The default split is 0.25 of the shadow distance. Local point and spot lights remain unshadowed by default.
 
 ```c
 RenderSettings settings = RenderSettingsDefaults();
 settings.shadows = true;
 settings.shadowResolution = 1024;
+settings.shadowCascadeCount = 2;
+settings.shadowCascadeSplit = 0.25f;
 settings.shadowDistance = 80.0f;
 settings.shadowDepthBias = 0.0008f;
 settings.shadowSlopeBias = 0.002f;

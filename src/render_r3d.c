@@ -7,6 +7,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdio.h>
+#include <limits.h>
 #if defined(_WIN32)
 #define Rectangle WinRectangle
 #define CloseWindow WinCloseWindow
@@ -20,16 +21,20 @@
 #endif
 
 #define RES_CAP 32
+#define SHADER_PROPERTY_CAP 32
+#define MATERIAL_UNIFORM_CAP 32
 typedef struct { Entity id; World *world; MaterialSpec mat; SEMaterial material; } Binding;
-typedef struct { unsigned generation; R3D_SurfaceShader *shader; char path[512]; unsigned refs; } SurfaceEntry;
+typedef struct { unsigned generation; R3D_SurfaceShader *shader; char path[512]; unsigned refs; RenderShaderProperty properties[SHADER_PROPERTY_CAP]; unsigned propertyCount; } SurfaceEntry;
 typedef struct { unsigned generation; R3D_ScreenShader *shader; char path[512]; RenderScreenStage stage; int order; bool used,enabled; } ScreenEntry;
-typedef struct { unsigned generation; MaterialSpec spec; R3D_SurfaceShader *alias; unsigned sourceShader; bool used; } MaterialEntry;
+typedef enum { UNIFORM_FLOAT, UNIFORM_INT, UNIFORM_VEC2, UNIFORM_VEC3, UNIFORM_VEC4, UNIFORM_TEXTURE } UniformType;
+typedef struct { char name[64]; UniformType type; Vector4 value; SETexture texture; char texturePath[512]; } MaterialUniform;
+typedef struct { unsigned generation; MaterialSpec spec; R3D_SurfaceShader *alias; unsigned sourceShader; MaterialUniform uniforms[MATERIAL_UNIFORM_CAP]; unsigned uniformCount; bool used; } MaterialEntry;
 typedef struct { unsigned generation; R3D_Light light; LocalLightSpec spec; int priority; bool used,enabled,spot; } LightEntry;
 typedef struct { unsigned generation; R3D_Cubemap sky; R3D_AmbientMap ambient; char sourcePath[512]; bool used; } EnvironmentEntry;
 typedef struct { unsigned generation; R3D_Probe probe; bool used,refreshPending; } ProbeEntry;
 typedef struct { char path[256]; Texture2D color,data; } TextureEntry;
 typedef struct { char path[256]; R3D_Mesh *meshes; int count; } ModelEntry;
-typedef struct { R3D_Mesh mesh; Matrix node; R3D_Material material; } Instance;
+typedef struct { R3D_Mesh mesh; Matrix node; R3D_Material material; unsigned materialIndex,primitiveIndex; } Instance;
 typedef struct {
     char path[512]; unsigned refs; GLBReport report;
     R3D_Mesh *meshes; cgltf_primitive **keys; int meshCount;
@@ -55,6 +60,7 @@ static Renderer *owner;
 static Asset *FindAsset(Renderer *r,GLBAssetID id,int *slot);
 static R3D_Material MakeMaterial(Renderer *r,MaterialSpec m);
 static void ApplyDynamicLight(Renderer *r,LightEntry *e);
+static const char *TexturePath(Renderer *r,SETexture texture);
 static float Unit(float x) { return fmaxf(0,fminf(1,x)); }
 /* R3D_LoadTextureFromImage consumes its Image, so keep our source intact. */
 static Texture2D UploadImage(Image image,bool color) {
@@ -69,17 +75,18 @@ RenderSettings RenderSettingsDefaults(void) {
     return (RenderSettings){.quality=RENDER_QUALITY_BALANCED,.resolutionScale=1.0f,.lighting=true,
         .shadows=false,.ssao=false,.bloom=false,.ibl=false,.shadowResolution=1024,
         .shadowDepthBias=0.0008f,.shadowSlopeBias=0.002f,.shadowSoftness=2.0f,
-        .shadowOpacity=1.0f,.shadowDistance=80.0f,.ssaoSampleCount=8,.ssaoRadius=0.8f,
+        .shadowOpacity=1.0f,.shadowDistance=80.0f,.shadowCascadeCount=2,.shadowCascadeSplit=0.25f,.ssaoSampleCount=8,.ssaoRadius=0.8f,
         .ssaoBias=0.03f,.ssaoIntensity=1.0f,.ssaoPower=1.0f,
         .tonemap=RENDER_TONEMAP_LINEAR,.exposure=1.0f,.tonemapWhite=1.0f,
         .autoExposure=false,.autoExposureMinEV=-1.0f,.autoExposureMaxEV=1.0f,
         .exposureCompensation=0.0f,.adaptationToBright=0.5f,.adaptationToDark=1.0f,
         .bloomMode=RENDER_BLOOM_SCREEN,.bloomThreshold=1.0f,.bloomSoftThreshold=0.5f,
-        .bloomIntensity=0.05f,.bloomLevels=0.5f,.bloomFilterRadius=1.0f};
+        .bloomIntensity=0.05f,.bloomLevels=0.5f,.bloomFilterRadius=1.0f,
+        .ssr=false,.ssrMaxRaySteps=32,.ssrBinarySteps=4,.ssrStepSize=0.125f,.ssrThickness=0.2f,.ssrMaxDistance=4.0f,.ssrEdgeFade=0.25f};
 }
-MaterialSpec MaterialDefault(Color c) { return (MaterialSpec){c,0.65f,0,0,0,0,0,0}; }
-MaterialSpec MaterialMetal(Color c) { return (MaterialSpec){c,0.28f,1,0,0,0,0,0}; }
-MaterialSpec MaterialMatte(Color c) { return (MaterialSpec){c,0.95f,0,0,0,0,0,0}; }
+MaterialSpec MaterialDefault(Color c) { return (MaterialSpec){.color=c,.roughness=0.65f,.normalScale=1.0f}; }
+MaterialSpec MaterialMetal(Color c) { return (MaterialSpec){.color=c,.roughness=0.28f,.metallic=1.0f,.normalScale=1.0f}; }
+MaterialSpec MaterialMatte(Color c) { return (MaterialSpec){.color=c,.roughness=0.95f,.normalScale=1.0f}; }
 const char *RenderBackendName(void) { return "R3D 0.10.0"; }
 bool RenderSupportsInstancing(void) { return true; }
 static uint32_t MakeHandle(unsigned slot,unsigned generation) { return (generation<<8)|(slot+1); }
@@ -220,8 +227,12 @@ bool RenderSetSettings(Renderer *r,RenderSettings s) {
        !isfinite(s.exposureCompensation)||!isfinite(s.adaptationToBright)||s.adaptationToBright<=0||!isfinite(s.adaptationToDark)||s.adaptationToDark<=0||
        s.bloomMode<RENDER_BLOOM_MIX||s.bloomMode>RENDER_BLOOM_SCREEN||!isfinite(s.bloomThreshold)||s.bloomThreshold<0||
        !isfinite(s.bloomSoftThreshold)||s.bloomSoftThreshold<0||s.bloomSoftThreshold>1||!isfinite(s.bloomIntensity)||s.bloomIntensity<0||
-       !isfinite(s.bloomLevels)||s.bloomLevels<=0||s.bloomLevels>1||!isfinite(s.bloomFilterRadius)||s.bloomFilterRadius<=0) return false;
+       !isfinite(s.bloomLevels)||s.bloomLevels<=0||s.bloomLevels>1||!isfinite(s.bloomFilterRadius)||s.bloomFilterRadius<=0||
+       (s.shadowCascadeCount!=1&&s.shadowCascadeCount!=2)||!isfinite(s.shadowCascadeSplit)||s.shadowCascadeSplit<0.05f||s.shadowCascadeSplit>0.95f||
+       s.ssrMaxRaySteps<4||s.ssrMaxRaySteps>256||s.ssrBinarySteps<0||s.ssrBinarySteps>16||!isfinite(s.ssrStepSize)||s.ssrStepSize<=0||
+       !isfinite(s.ssrThickness)||s.ssrThickness<=0||!isfinite(s.ssrMaxDistance)||s.ssrMaxDistance<=0||!isfinite(s.ssrEdgeFade)||s.ssrEdgeFade<0||s.ssrEdgeFade>=1) return false;
     if(!R3D_SetDirectionalShadowMapResolution((int)s.shadowResolution)) return false;
+    if(!R3D_SetDirectionalShadowCascades((int)s.shadowCascadeCount,s.shadowCascadeSplit)) return false;
     r->settings=s; r->config.lighting=s.lighting; ApplyEnvironment(r);
     R3D_SetAntiAliasingPreset(s.quality==RENDER_QUALITY_LOW?R3D_ANTI_ALIASING_PRESET_LOW:
         s.quality==RENDER_QUALITY_HIGH?R3D_ANTI_ALIASING_PRESET_HIGH:R3D_ANTI_ALIASING_PRESET_MEDIUM);
@@ -240,6 +251,8 @@ bool RenderSetSettings(Renderer *r,RenderSettings s) {
     env->ssao.bias=s.ssaoBias;
     env->ssao.intensity=s.ssaoIntensity;
     env->ssao.power=s.ssaoPower;
+    env->ssr.enabled=s.ssr;env->ssr.maxRaySteps=s.ssrMaxRaySteps;env->ssr.binarySteps=s.ssrBinarySteps;
+    env->ssr.stepSize=s.ssrStepSize;env->ssr.thickness=s.ssrThickness;env->ssr.maxDistance=s.ssrMaxDistance;env->ssr.edgeFade=s.ssrEdgeFade;
     env->tonemap.mode=(R3D_Tonemap)s.tonemap;
     env->tonemap.exposure=s.exposure;
     env->tonemap.white=s.tonemapWhite;
@@ -320,11 +333,33 @@ void RenderModelDrawMaterial(Renderer *r,RenderModel id,SETransform t,SEMaterial
     if(m->alias) mat.shader=m->alias;
     for(int i=0;i<model->count;i++) { R3D_DrawMeshPro(model->meshes[i],mat,pose); r->stats.drawCalls++; }
 }
-void RenderDrawGLBMaterial(Renderer *r,unsigned int id,SETransform t,SEMaterial h) {
-    Asset *a=FindAsset(r,id,NULL); MaterialEntry *m=GetMaterial(r,h); if(!a||!m||!r->active) return;
-    Matrix root=Pose(t); R3D_Material mat=MakeMaterial(r,m->spec); if(m->alias) mat.shader=m->alias;
-    for(int i=0;i<a->instanceCount;i++) { Instance *v=&a->instances[i]; R3D_DrawMeshPro(v->mesh,mat,MatrixMultiply(v->node,root)); r->stats.drawCalls++; }
+static bool DrawGLBInstances(Renderer *r,Asset *a,SETransform t,MaterialEntry *m,int filter,unsigned index) {
+    if(!a||!m||!r->active)return false;
+    Matrix root=Pose(t);R3D_Material mat=MakeMaterial(r,m->spec);if(m->alias)mat.shader=m->alias;unsigned draws=0;
+    for(unsigned i=0;i<(unsigned)a->instanceCount;i++) {
+        Instance *v=&a->instances[i];
+        if(filter==1&&v->materialIndex!=index)continue;
+        if(filter==2&&v->primitiveIndex!=index)continue;
+        R3D_DrawMeshPro(v->mesh,mat,MatrixMultiply(v->node,root));r->stats.drawCalls++;draws++;
+    }
+    return draws>0;
 }
+void RenderDrawGLBMaterial(Renderer *r,unsigned int id,SETransform t,SEMaterial h) { DrawGLBInstances(r,FindAsset(r,id,NULL),t,GetMaterial(r,h),0,0); }
+bool RenderDrawGLBMaterialSlot(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { return DrawGLBInstances(r,FindAsset(r,id,NULL),t,GetMaterial(r,h),1,index); }
+bool RenderDrawGLBPrimitiveMaterial(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { return DrawGLBInstances(r,FindAsset(r,id,NULL),t,GetMaterial(r,h),2,index); }
+static bool DrawGLBOverride(Renderer *r,unsigned int id,unsigned index,SETransform t,MaterialEntry *replacement,int filter) {
+    Asset *a=FindAsset(r,id,NULL);if(!r||!r->active||!a||!replacement)return false;
+    Matrix root=Pose(t);unsigned draws=0;
+    for(unsigned i=0;i<(unsigned)a->instanceCount;i++) {
+        Instance *v=&a->instances[i];unsigned key=filter==1?v->materialIndex:v->primitiveIndex;
+        R3D_Material material=v->material;
+        if(key==index){material=MakeMaterial(r,replacement->spec);if(replacement->alias)material.shader=replacement->alias;}
+        R3D_DrawMeshPro(v->mesh,material,MatrixMultiply(v->node,root));r->stats.drawCalls++;draws++;
+    }
+    return draws>0;
+}
+bool RenderDrawGLBWithMaterialSlotOverride(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { return DrawGLBOverride(r,id,index,t,GetMaterial(r,h),1); }
+bool RenderDrawGLBWithPrimitiveOverride(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { return DrawGLBOverride(r,id,index,t,GetMaterial(r,h),2); }
 static void ApplyDynamicLight(Renderer *r,LightEntry *e) {
     LocalLightSpec s=e->spec;
     R3D_SetLightPosition(e->light,s.position);
@@ -388,17 +423,71 @@ static Texture2D Resolve(Renderer *r,SETexture id,bool color) {
 static R3D_Material MakeMaterial(Renderer *r,MaterialSpec m) {
     R3D_Material out=R3D_GetDefaultMaterial();
     out.albedo.color=m.color; out.albedo.texture=Resolve(r,m.texture,true);
-    out.normal.texture=Resolve(r,m.normalTexture,false);
+    out.normal.texture=Resolve(r,m.normalTexture,false);out.normal.scale=m.normalScale>0?m.normalScale:1.0f;
     out.orm.roughness=Unit(m.roughness); out.orm.metalness=Unit(m.metallic);
     out.orm.texture=Resolve(r,m.occlusionTexture,false);
     out.orm.occlusion=out.orm.texture.id?1:0;
     out.emission.color=m.color; out.emission.energy=fmaxf(0,m.emission);
+    out.emission.texture=Resolve(r,m.emissionTexture,true);
     SurfaceEntry *shader=GetSurface(r,m.shader); if(shader) out.shader=shader->shader;
     return out;
 }
 static void Report(RenderReport *out,bool ok,const char *message) {
     if(!out) return;
     out->ok=ok; snprintf(out->message,sizeof(out->message),"%s",message?message:"");
+}
+static RenderShaderPropertyType PropertyType(const char *s,bool *ok) {
+    *ok=true;
+    if(!strcmp(s,"float"))return RENDER_SHADER_FLOAT;
+    if(!strcmp(s,"int"))return RENDER_SHADER_INT;
+    if(!strcmp(s,"bool"))return RENDER_SHADER_BOOL;
+    if(!strcmp(s,"vec2"))return RENDER_SHADER_VECTOR2;
+    if(!strcmp(s,"vec3"))return RENDER_SHADER_VECTOR3;
+    if(!strcmp(s,"vec4"))return RENDER_SHADER_VECTOR4;
+    if(!strcmp(s,"color"))return RENDER_SHADER_COLOR;
+    if(!strcmp(s,"texture"))return RENDER_SHADER_TEXTURE;
+    *ok=false;return RENDER_SHADER_FLOAT;
+}
+static bool LoadShaderProperties(const char *shaderPath,RenderShaderProperty *properties,unsigned *count,char *message,size_t cap) {
+    char path[600]; *count=0;
+    if(strlen(shaderPath)>=sizeof(path)-8){if(message&&cap)snprintf(message,cap,"Shader path is too long for a .seprops sidecar");return false;}
+    snprintf(path,sizeof(path),"%s.seprops",shaderPath); FILE *f=fopen(path,"r");
+    if(!f) return true;
+    char line[512]; unsigned lineNo=0;
+    while(fgets(line,sizeof(line),f)) {
+        lineNo++; char *p=line; while(*p==' '||*p=='\t')p++; if(!*p||*p=='\n'||*p=='#')continue;
+        char type[24]={0},name[64]={0},label[96]={0},range[16]={0};
+        RenderShaderProperty v={0};
+        int n=sscanf(p,"%23s %63s %95s %f %f %f %f %f %f %f %f %f %f %f %f %15s",
+            type,name,label,&v.defaultValue.x,&v.defaultValue.y,&v.defaultValue.z,&v.defaultValue.w,
+            &v.minimum.x,&v.minimum.y,&v.minimum.z,&v.minimum.w,&v.maximum.x,&v.maximum.y,&v.maximum.z,&v.maximum.w,range);
+        bool validType=false; v.type=PropertyType(type,&validType);
+        if(n!=16||!validType||*count>=SHADER_PROPERTY_CAP) {
+            if(message&&cap)snprintf(message,cap,"Invalid shader metadata at line %u (max %u properties)",lineNo,SHADER_PROPERTY_CAP);
+            fclose(f);*count=0;return false;
+        }
+        if(strcmp(range,"range")&&strcmp(range,"norange")) {
+            if(message&&cap)snprintf(message,cap,"Expected range or norange at metadata line %u",lineNo);
+            fclose(f);*count=0;return false;
+        }
+        for(unsigned i=0;i<*count;i++) if(!strcmp(properties[i].name,name)) {
+            if(message&&cap)snprintf(message,cap,"Duplicate shader property '%s'",name);
+            fclose(f);*count=0;return false;
+        }
+        snprintf(v.name,sizeof(v.name),"%s",name);snprintf(v.label,sizeof(v.label),"%s",label);v.hasRange=!strcmp(range,"range");
+        if(!isfinite(v.defaultValue.x)||!isfinite(v.defaultValue.y)||!isfinite(v.defaultValue.z)||!isfinite(v.defaultValue.w)||
+           !isfinite(v.minimum.x)||!isfinite(v.minimum.y)||!isfinite(v.minimum.z)||!isfinite(v.minimum.w)||
+           !isfinite(v.maximum.x)||!isfinite(v.maximum.y)||!isfinite(v.maximum.z)||!isfinite(v.maximum.w)) {
+            if(message&&cap)snprintf(message,cap,"Non-finite shader property value at metadata line %u",lineNo);
+            fclose(f);*count=0;return false;
+        }
+        properties[(*count)++]=v;
+    }
+    fclose(f);return true;
+}
+unsigned RenderSurfaceShaderPropertyCount(Renderer *r,SESurfaceShader h) { SurfaceEntry *e=GetSurface(r,h);return e?e->propertyCount:0; }
+bool RenderSurfaceShaderPropertyGet(Renderer *r,SESurfaceShader h,unsigned index,RenderShaderProperty *out) {
+    SurfaceEntry *e=GetSurface(r,h);if(!e||!out||index>=e->propertyCount)return false;*out=e->properties[index];return true;
 }
 SESurfaceShader RenderLoadSurfaceShader(Renderer *r,const char *path,RenderReport *report) {
     if(!r||!path||!path[0]) { Report(report,false,"Invalid renderer or shader path"); return 0; }
@@ -407,11 +496,58 @@ SESurfaceShader RenderLoadSurfaceShader(Renderer *r,const char *path,RenderRepor
     }
     unsigned slot=32; for(unsigned i=0;i<32;i++) if(!r->surface[i].shader) { slot=i; break; }
     if(slot==32) { Report(report,false,"Surface shader handle table is full"); return 0; }
+    RenderShaderProperty properties[SHADER_PROPERTY_CAP]={0};unsigned propertyCount=0;char metadataError[256];
+    if(!LoadShaderProperties(path,properties,&propertyCount,metadataError,sizeof(metadataError))) { Report(report,false,metadataError);return 0; }
     R3D_SurfaceShader *shader=R3D_LoadSurfaceShader(path);
     if(!shader) { r->shaderCompileFailures++; Report(report,false,"R3D could not compile or load the surface shader; see R3D log for compiler details"); return 0; }
     SurfaceEntry *e=&r->surface[slot]; if(++e->generation==0) e->generation=1;
-    e->shader=shader; e->refs=0; snprintf(e->path,sizeof(e->path),"%s",path);
+    e->shader=shader; e->refs=0; e->propertyCount=propertyCount;memcpy(e->properties,properties,sizeof(properties));snprintf(e->path,sizeof(e->path),"%s",path);
     Report(report,true,"Surface shader compiled"); return MakeHandle(slot,e->generation);
+}
+static void ApplyUniform(Renderer *r,R3D_SurfaceShader *alias,const MaterialUniform *u) {
+    switch(u->type) {
+        case UNIFORM_FLOAT: R3D_SetSurfaceShaderUniform(alias,u->name,&u->value.x);break;
+        case UNIFORM_INT: { int value=(int)u->value.x;R3D_SetSurfaceShaderUniform(alias,u->name,&value);break; }
+        case UNIFORM_VEC2: { Vector2 value={u->value.x,u->value.y};R3D_SetSurfaceShaderUniform(alias,u->name,&value);break; }
+        case UNIFORM_VEC3: { Vector3 value={u->value.x,u->value.y,u->value.z};R3D_SetSurfaceShaderUniform(alias,u->name,&value);break; }
+        case UNIFORM_VEC4: R3D_SetSurfaceShaderUniform(alias,u->name,&u->value);break;
+        case UNIFORM_TEXTURE: { Texture2D tex=Resolve(r,u->texture,false);if(tex.id)R3D_SetSurfaceShaderSampler(alias,u->name,tex);break; }
+    }
+}
+static bool StoreUniform(Renderer *r,MaterialEntry *m,const char *name,UniformType type,Vector4 value,SETexture texture);
+static void ApplyMaterialDefaults(Renderer *r,MaterialEntry *m,SurfaceEntry *source) {
+    if(!r||!m||!source)return;
+    for(unsigned i=0;i<source->propertyCount;i++) {
+        RenderShaderProperty *p=&source->properties[i];
+        switch(p->type) {
+            case RENDER_SHADER_FLOAT: StoreUniform(r,m,p->name,UNIFORM_FLOAT,p->defaultValue,0); break;
+            case RENDER_SHADER_INT: case RENDER_SHADER_BOOL: StoreUniform(r,m,p->name,UNIFORM_INT,p->defaultValue,0); break;
+            case RENDER_SHADER_VECTOR2: StoreUniform(r,m,p->name,UNIFORM_VEC2,p->defaultValue,0); break;
+            case RENDER_SHADER_VECTOR3: StoreUniform(r,m,p->name,UNIFORM_VEC3,p->defaultValue,0); break;
+            case RENDER_SHADER_VECTOR4: case RENDER_SHADER_COLOR: StoreUniform(r,m,p->name,UNIFORM_VEC4,p->defaultValue,0); break;
+            case RENDER_SHADER_TEXTURE: break;
+        }
+    }
+}
+bool RenderReloadSurfaceShader(Renderer *r,SESurfaceShader h,RenderReport *report) {
+    SurfaceEntry *e=GetSurface(r,h);if(!e){Report(report,false,"Invalid surface shader handle");return false;}
+    RenderShaderProperty properties[SHADER_PROPERTY_CAP]={0};unsigned propertyCount=0;char metadataError[256];
+    if(!LoadShaderProperties(e->path,properties,&propertyCount,metadataError,sizeof(metadataError))) {Report(report,false,metadataError);return false;}
+    R3D_SurfaceShader *replacement=R3D_LoadSurfaceShader(e->path);
+    if(!replacement){r->shaderCompileFailures++;Report(report,false,"Shader reload failed; the last working shader remains active. See R3D log for compiler details");return false;}
+    R3D_SurfaceShader *aliases[128]={0};
+    for(unsigned i=0;i<128;i++) if(r->materials[i].used&&r->materials[i].sourceShader==h) {
+        aliases[i]=R3D_LoadSurfaceShaderAlias(replacement);
+        if(!aliases[i]) {
+            for(unsigned j=0;j<128;j++)if(aliases[j])R3D_UnloadSurfaceShader(aliases[j]);
+            R3D_UnloadSurfaceShader(replacement);Report(report,false,"Could not allocate replacement shader aliases; current materials remain active");return false;
+        }
+        for(unsigned j=0;j<r->materials[i].uniformCount;j++)ApplyUniform(r,aliases[i],&r->materials[i].uniforms[j]);
+    }
+    R3D_SurfaceShader *old=e->shader;
+    for(unsigned i=0;i<128;i++) if(aliases[i]) {R3D_UnloadSurfaceShader(r->materials[i].alias);r->materials[i].alias=aliases[i];}
+    e->shader=replacement;e->propertyCount=propertyCount;memcpy(e->properties,properties,sizeof(properties));
+    R3D_UnloadSurfaceShader(old);Report(report,true,"Surface shader reloaded; material handles and saved uniform values were preserved");return true;
 }
 bool RenderReleaseSurfaceShader(Renderer *r,SESurfaceShader h) {
     SurfaceEntry *e=GetSurface(r,h); if(!e||e->refs) return false;
@@ -514,19 +650,24 @@ SEMaterial RenderMaterialCreate(Renderer *r,MaterialSpec spec) {
             SurfaceEntry *s=GetSurface(r,spec.shader); m->alias=R3D_LoadSurfaceShaderAlias(s->shader);
             if(!m->alias) { m->used=false; return 0; }
             m->sourceShader=spec.shader; s->refs++;
+            ApplyMaterialDefaults(r,m,s);
         }
         return MakeHandle(i,m->generation);
     }
     return 0;
 }
 SEMaterial RenderMaterialClone(Renderer *r,SEMaterial h) {
-    MaterialEntry *m=GetMaterial(r,h); return m?RenderMaterialCreate(r,m->spec):0;
+    MaterialEntry *m=GetMaterial(r,h); if(!m)return 0;SEMaterial clone=RenderMaterialCreate(r,m->spec);MaterialEntry *c=GetMaterial(r,clone);
+    if(!c)return 0;
+    c->uniformCount=m->uniformCount;memcpy(c->uniforms,m->uniforms,sizeof(m->uniforms));
+    for(unsigned i=0;i<c->uniformCount;i++)ApplyUniform(r,c->alias,&c->uniforms[i]);
+    return clone;
 }
 bool RenderMaterialRelease(Renderer *r,SEMaterial h) {
     MaterialEntry *m=GetMaterial(r,h); if(!m) return false;
     if(m->alias) R3D_UnloadSurfaceShader(m->alias);
     SurfaceEntry *s=GetSurface(r,m->sourceShader); if(s&&s->refs) s->refs--;
-    memset(&m->spec,0,sizeof(m->spec)); m->alias=NULL; m->sourceShader=0; m->used=false; return true;
+    memset(&m->spec,0,sizeof(m->spec));memset(m->uniforms,0,sizeof(m->uniforms));m->uniformCount=0;m->alias=NULL; m->sourceShader=0; m->used=false; return true;
 }
 bool RenderMaterialSetSpec(Renderer *r,SEMaterial h,MaterialSpec spec) {
     MaterialEntry *m=GetMaterial(r,h); if(!m||(spec.shader&&!GetSurface(r,spec.shader))) return false;
@@ -536,6 +677,8 @@ bool RenderMaterialSetSpec(Renderer *r,SEMaterial h,MaterialSpec spec) {
         if(m->alias) R3D_UnloadSurfaceShader(m->alias);
         SurfaceEntry *old=GetSurface(r,m->sourceShader); if(old&&old->refs) old->refs--;
         m->alias=alias; m->sourceShader=spec.shader;
+        m->uniformCount=0;memset(m->uniforms,0,sizeof(m->uniforms));
+        if(next) ApplyMaterialDefaults(r,m,next);
     }
     m->spec=spec; return true;
 }
@@ -546,31 +689,40 @@ bool RenderMaterialSetShader(Renderer *r,SEMaterial h,SESurfaceShader shader) {
     MaterialEntry *m=GetMaterial(r,h); if(!m) return false;
     MaterialSpec spec=m->spec; spec.shader=shader; return RenderMaterialSetSpec(r,h,spec);
 }
-bool RenderMaterialSetFloat(Renderer *r,SEMaterial h,const char *name,float v) {
-    MaterialEntry *m=GetMaterial(r,h); if(!m||!m->alias||!name||!isfinite(v)) return false;
-    R3D_SetSurfaceShaderUniform(m->alias,name,&v); return true;
+static bool StoreUniform(Renderer *r,MaterialEntry *m,const char *name,UniformType type,Vector4 value,SETexture texture) {
+    if(!r||!m||!m->alias||!name||!name[0]||strlen(name)>=64)return false;
+    SurfaceEntry *source=GetSurface(r,m->sourceShader);
+    if(source)for(unsigned p=0;p<source->propertyCount;p++)if(!strcmp(source->properties[p].name,name)) {
+        RenderShaderProperty *property=&source->properties[p];RenderShaderPropertyType declared=property->type;
+        bool compatible=(type==UNIFORM_FLOAT&&declared==RENDER_SHADER_FLOAT)||
+            (type==UNIFORM_INT&&(declared==RENDER_SHADER_INT||declared==RENDER_SHADER_BOOL))||
+            (type==UNIFORM_VEC2&&declared==RENDER_SHADER_VECTOR2)||
+            (type==UNIFORM_VEC3&&declared==RENDER_SHADER_VECTOR3)||
+            (type==UNIFORM_VEC4&&(declared==RENDER_SHADER_VECTOR4||declared==RENDER_SHADER_COLOR))||
+            (type==UNIFORM_TEXTURE&&declared==RENDER_SHADER_TEXTURE);
+        if(!compatible)return false;
+        if(property->hasRange&&type!=UNIFORM_TEXTURE) {
+            value.x=fmaxf(property->minimum.x,fminf(property->maximum.x,value.x));
+            value.y=fmaxf(property->minimum.y,fminf(property->maximum.y,value.y));
+            value.z=fmaxf(property->minimum.z,fminf(property->maximum.z,value.z));
+            value.w=fmaxf(property->minimum.w,fminf(property->maximum.w,value.w));
+        }
+        break;
+    }
+    unsigned i=0;for(;i<m->uniformCount;i++)if(!strcmp(m->uniforms[i].name,name))break;
+    if(i==m->uniformCount&&m->uniformCount>=MATERIAL_UNIFORM_CAP)return false;
+    MaterialUniform u={0};snprintf(u.name,sizeof(u.name),"%s",name);u.type=type;u.value=value;u.texture=texture;
+    if(type==UNIFORM_TEXTURE){const char *p=TexturePath(r,texture);if(p)snprintf(u.texturePath,sizeof(u.texturePath),"%s",p);}
+    if(type==UNIFORM_INT)u.value.x=(float)(int)value.x;
+    if(i==m->uniformCount)m->uniformCount++;
+    m->uniforms[i]=u;ApplyUniform(r,m->alias,&m->uniforms[i]);return true;
 }
-bool RenderMaterialSetInt(Renderer *r,SEMaterial h,const char *name,int v) {
-    MaterialEntry *m=GetMaterial(r,h); if(!m||!m->alias||!name) return false;
-    R3D_SetSurfaceShaderUniform(m->alias,name,&v); return true;
-}
-bool RenderMaterialSetVector2(Renderer *r,SEMaterial h,const char *name,Vector2 v) {
-    MaterialEntry *m=GetMaterial(r,h); if(!m||!m->alias||!name) return false;
-    R3D_SetSurfaceShaderUniform(m->alias,name,&v); return true;
-}
-bool RenderMaterialSetVector3(Renderer *r,SEMaterial h,const char *name,Vector3 v) {
-    MaterialEntry *m=GetMaterial(r,h); if(!m||!m->alias||!name) return false;
-    R3D_SetSurfaceShaderUniform(m->alias,name,&v); return true;
-}
-bool RenderMaterialSetVector4(Renderer *r,SEMaterial h,const char *name,Vector4 v) {
-    MaterialEntry *m=GetMaterial(r,h); if(!m||!m->alias||!name) return false;
-    R3D_SetSurfaceShaderUniform(m->alias,name,&v); return true;
-}
-bool RenderMaterialSetTexture(Renderer *r,SEMaterial h,const char *name,SETexture texture) {
-    MaterialEntry *m=GetMaterial(r,h); Texture2D t=Resolve(r,texture,false);
-    if(!m||!m->alias||!name||!t.id) return false;
-    R3D_SetSurfaceShaderSampler(m->alias,name,t); return true;
-}
+bool RenderMaterialSetFloat(Renderer *r,SEMaterial h,const char *name,float v) { MaterialEntry *m=GetMaterial(r,h);return isfinite(v)&&StoreUniform(r,m,name,UNIFORM_FLOAT,(Vector4){v,0,0,0},0); }
+bool RenderMaterialSetInt(Renderer *r,SEMaterial h,const char *name,int v) { MaterialEntry *m=GetMaterial(r,h);return StoreUniform(r,m,name,UNIFORM_INT,(Vector4){(float)v,0,0,0},0); }
+bool RenderMaterialSetVector2(Renderer *r,SEMaterial h,const char *name,Vector2 v) { MaterialEntry *m=GetMaterial(r,h);return isfinite(v.x)&&isfinite(v.y)&&StoreUniform(r,m,name,UNIFORM_VEC2,(Vector4){v.x,v.y,0,0},0); }
+bool RenderMaterialSetVector3(Renderer *r,SEMaterial h,const char *name,Vector3 v) { MaterialEntry *m=GetMaterial(r,h);return isfinite(v.x)&&isfinite(v.y)&&isfinite(v.z)&&StoreUniform(r,m,name,UNIFORM_VEC3,(Vector4){v.x,v.y,v.z,0},0); }
+bool RenderMaterialSetVector4(Renderer *r,SEMaterial h,const char *name,Vector4 v) { MaterialEntry *m=GetMaterial(r,h);return isfinite(v.x)&&isfinite(v.y)&&isfinite(v.z)&&isfinite(v.w)&&StoreUniform(r,m,name,UNIFORM_VEC4,v,0); }
+bool RenderMaterialSetTexture(Renderer *r,SEMaterial h,const char *name,SETexture texture) { MaterialEntry *m=GetMaterial(r,h);Texture2D t=Resolve(r,texture,false);return t.id&&StoreUniform(r,m,name,UNIFORM_TEXTURE,(Vector4){0},texture); }
 static const char *TexturePath(Renderer *r,SETexture texture) {
     if(!r||!texture||(texture&0x80000000u)||texture>(unsigned)r->textureCount) return NULL;
     return r->textures[texture-1].path;
@@ -591,15 +743,23 @@ static bool ReadPath(FILE *f,char *out,size_t capacity) {
 bool RenderMaterialSave(Renderer *r,SEMaterial h,const char *path,char *error,size_t cap) {
     MaterialEntry *m=GetMaterial(r,h);
     if(!m||!path||!path[0]) { if(error&&cap) snprintf(error,cap,"Invalid material or path"); return false; }
-    const char *base=TexturePath(r,m->spec.texture),*normal=TexturePath(r,m->spec.normalTexture),*ao=TexturePath(r,m->spec.occlusionTexture);
+    const char *base=TexturePath(r,m->spec.texture),*normal=TexturePath(r,m->spec.normalTexture),*ao=TexturePath(r,m->spec.occlusionTexture),*emission=TexturePath(r,m->spec.emissionTexture);
     SurfaceEntry *shader=GetSurface(r,m->sourceShader);
-    if((m->spec.texture&&!base)||(m->spec.normalTexture&&!normal)||(m->spec.occlusionTexture&&!ao)||(m->sourceShader&&!shader)) {
+    if((m->spec.texture&&!base)||(m->spec.normalTexture&&!normal)||(m->spec.occlusionTexture&&!ao)||(m->spec.emissionTexture&&!emission)||(m->sourceShader&&!shader)) {
         if(error&&cap) snprintf(error,cap,"Material contains an embedded GLB texture that cannot be saved as a standalone path");
         return false;
     }
+    for(unsigned i=0;i<m->uniformCount;i++)if(m->uniforms[i].type==UNIFORM_TEXTURE&&!m->uniforms[i].texturePath[0]) {
+        if(error&&cap)snprintf(error,cap,"Custom shader sampler '%s' uses a GLB-embedded texture and cannot be saved by path",m->uniforms[i].name);
+        return false;
+    }
     FILE *f=fopen(path,"w"); if(!f) { if(error&&cap) snprintf(error,cap,"Cannot open material file for writing"); return false; }
-    int ok=fprintf(f,"SE_MATERIAL 2\n%u %u %u %u %.9g %.9g %.9g\n",m->spec.color.r,m->spec.color.g,m->spec.color.b,m->spec.color.a,m->spec.roughness,m->spec.metallic,m->spec.emission)>0;
-    if(ok) ok=WritePath(f,base)&&WritePath(f,normal)&&WritePath(f,ao)&&WritePath(f,shader?shader->path:NULL);
+    int ok=fprintf(f,"SE_MATERIAL 4\n%u %u %u %u %.9g %.9g %.9g %.9g\n",m->spec.color.r,m->spec.color.g,m->spec.color.b,m->spec.color.a,m->spec.roughness,m->spec.metallic,m->spec.emission,m->spec.normalScale)>0;
+    if(ok) ok=WritePath(f,base)&&WritePath(f,normal)&&WritePath(f,ao)&&WritePath(f,shader?shader->path:NULL)&&WritePath(f,emission);
+    if(ok) ok=fprintf(f,"%u\n",m->uniformCount)>0;
+    for(unsigned i=0;ok&&i<m->uniformCount;i++) {
+        const MaterialUniform *u=&m->uniforms[i];ok=fprintf(f,"%d %.9g %.9g %.9g %.9g\n",(int)u->type,u->value.x,u->value.y,u->value.z,u->value.w)>0&&WritePath(f,u->name)&&WritePath(f,u->type==UNIFORM_TEXTURE?u->texturePath:NULL);
+    }
     if(fclose(f)) ok=0;
     if(error&&cap) snprintf(error,cap,"%s",ok?"":"Material write failed");
     return ok!=0;
@@ -607,20 +767,46 @@ bool RenderMaterialSave(Renderer *r,SEMaterial h,const char *path,char *error,si
 SEMaterial RenderMaterialLoad(Renderer *r,const char *path,char *error,size_t cap) {
     if(error&&cap) error[0]=0;
     FILE *f=path?fopen(path,"r"):NULL; if(!r||!f) { if(error&&cap) snprintf(error,cap,"Invalid renderer or cannot open material file"); return 0; }
-    char magic[32]; int version; unsigned cr,cg,cb,ca; float rough,metal,emission;
-    char base[512],normal[512],ao[512],shaderPath[512];
-    bool ok=fscanf(f,"%31s %d",magic,&version)==2&&!strcmp(magic,"SE_MATERIAL")&&version==2&&
-        fscanf(f,"%u %u %u %u %f %f %f",&cr,&cg,&cb,&ca,&rough,&metal,&emission)==7&&
+    char magic[32]; int version; unsigned cr,cg,cb,ca; float rough,metal,emission,normalScale=1.0f;
+    char base[512],normal[512],ao[512],shaderPath[512],emissionPath[512]={0};
+    bool ok=fscanf(f,"%31s %d",magic,&version)==2&&!strcmp(magic,"SE_MATERIAL")&&(version==2||version==3||version==4)&&
+        fscanf(f,version>=4?"%u %u %u %u %f %f %f %f":"%u %u %u %u %f %f %f",&cr,&cg,&cb,&ca,&rough,&metal,&emission,version>=4?&normalScale:NULL)==(version>=4?8:7)&&
         cr<=255&&cg<=255&&cb<=255&&ca<=255&&isfinite(rough)&&isfinite(metal)&&isfinite(emission)&&
-        fgetc(f)=='\n'&&ReadPath(f,base,sizeof(base))&&ReadPath(f,normal,sizeof(normal))&&
-        ReadPath(f,ao,sizeof(ao))&&ReadPath(f,shaderPath,sizeof(shaderPath));
+        isfinite(normalScale)&&fgetc(f)=='\n'&&ReadPath(f,base,sizeof(base))&&ReadPath(f,normal,sizeof(normal))&&
+        ReadPath(f,ao,sizeof(ao))&&ReadPath(f,shaderPath,sizeof(shaderPath))&&(version<4||ReadPath(f,emissionPath,sizeof(emissionPath)));
+    MaterialUniform uniforms[MATERIAL_UNIFORM_CAP]={0};unsigned uniformCount=0;
+    if(ok&&version>=3) {
+        ok=fscanf(f,"%u",&uniformCount)==1&&uniformCount<=MATERIAL_UNIFORM_CAP&&fgetc(f)=='\n';
+        for(unsigned i=0;ok&&i<uniformCount;i++) {
+            int type=-1;MaterialUniform *u=&uniforms[i];
+            ok=fscanf(f,"%d %f %f %f %f",&type,&u->value.x,&u->value.y,&u->value.z,&u->value.w)==5&&type>=UNIFORM_FLOAT&&type<=UNIFORM_TEXTURE&&
+                isfinite(u->value.x)&&isfinite(u->value.y)&&isfinite(u->value.z)&&isfinite(u->value.w)&&fgetc(f)=='\n';
+            u->type=(UniformType)type;
+            if(ok)ok=ReadPath(f,u->name,sizeof(u->name))&&u->name[0]&&ReadPath(f,u->texturePath,sizeof(u->texturePath));
+            for(unsigned j=0;ok&&j<i;j++)if(!strcmp(uniforms[j].name,u->name))ok=false;
+        }
+    }
     fclose(f); if(!ok) { if(error&&cap) snprintf(error,cap,"Material file is malformed or unsupported"); return 0; }
-    MaterialSpec spec=MaterialDefault((Color){cr,cg,cb,ca}); spec.roughness=Unit(rough); spec.metallic=Unit(metal); spec.emission=fmaxf(0,emission);
+    MaterialSpec spec=MaterialDefault((Color){cr,cg,cb,ca}); spec.roughness=Unit(rough); spec.metallic=Unit(metal); spec.emission=fmaxf(0,emission);spec.normalScale=normalScale;
     if(base[0]&&!(spec.texture=RenderLoadTexture(r,base))) { if(error&&cap)snprintf(error,cap,"Cannot load material base texture");return 0; }
     if(normal[0]&&!(spec.normalTexture=RenderLoadTexture(r,normal))) { if(error&&cap)snprintf(error,cap,"Cannot load material normal texture");return 0; }
     if(ao[0]&&!(spec.occlusionTexture=RenderLoadTexture(r,ao))) { if(error&&cap)snprintf(error,cap,"Cannot load material occlusion texture");return 0; }
+    if(emissionPath[0]&&!(spec.emissionTexture=RenderLoadTexture(r,emissionPath))) { if(error&&cap)snprintf(error,cap,"Cannot load material emission texture");return 0; }
     if(shaderPath[0]) { RenderReport report; spec.shader=RenderLoadSurfaceShader(r,shaderPath,&report); if(!spec.shader){if(error&&cap)snprintf(error,cap,"%s",report.message);return 0;} }
-    SEMaterial h=RenderMaterialCreate(r,spec); if(!h&&error&&cap) snprintf(error,cap,"Material handle table is full"); return h;
+    SEMaterial h=RenderMaterialCreate(r,spec); if(!h){if(error&&cap)snprintf(error,cap,"Material handle table is full");return 0;}
+    for(unsigned i=0;i<uniformCount;i++) {
+        MaterialUniform *u=&uniforms[i];bool applied=false;
+        switch(u->type) {
+            case UNIFORM_FLOAT:applied=RenderMaterialSetFloat(r,h,u->name,u->value.x);break;
+            case UNIFORM_INT:applied=RenderMaterialSetInt(r,h,u->name,(int)u->value.x);break;
+            case UNIFORM_VEC2:applied=RenderMaterialSetVector2(r,h,u->name,(Vector2){u->value.x,u->value.y});break;
+            case UNIFORM_VEC3:applied=RenderMaterialSetVector3(r,h,u->name,(Vector3){u->value.x,u->value.y,u->value.z});break;
+            case UNIFORM_VEC4:applied=RenderMaterialSetVector4(r,h,u->name,u->value);break;
+            case UNIFORM_TEXTURE:{SETexture tex=RenderLoadTexture(r,u->texturePath);applied=tex&&RenderMaterialSetTexture(r,h,u->name,tex);break;}
+        }
+        if(!applied){RenderMaterialRelease(r,h);if(error&&cap)snprintf(error,cap,"Could not restore custom shader uniform '%s'",u->name);return 0;}
+    }
+    return h;
 }
 static bool Visible(RenderConfig cfg,Camera3D cam,Vector3 p,float radius) {
     Vector3 f=Vector3Normalize(Vector3Subtract(cam.target,cam.position));
@@ -717,7 +903,7 @@ void RenderWorld(Renderer *r,World *w,Camera3D cam) {
 }
 RenderStats RenderGetStats(Renderer *r) { return r?r->stats:(RenderStats){0}; }
 RenderCapabilities RenderGetCapabilities(Renderer *r) {
-    (void)r; return (RenderCapabilities){"R3D 0.10.0 + SE rendering extensions",true,true,true,true,true,true,true,64,8,8};
+    (void)r; return (RenderCapabilities){"R3D 0.10.0 + SE rendering extensions",true,true,true,true,true,true,true,64,8,8,true,true};
 }
 RenderDiagnostics RenderGetDiagnostics(Renderer *r) {
     RenderDiagnostics d={0}; if(!r) return d;
@@ -729,7 +915,7 @@ RenderDiagnostics RenderGetDiagnostics(Renderer *r) {
     d.liveTextures=(unsigned)r->textureCount; d.liveModels=(unsigned)r->modelCount;
     for(int i=0;i<16;i++) if(r->assets[i]) d.liveGlbAssets++;
     d.shaderCompileFailures=r->shaderCompileFailures;
-    d.activeShadowMaps=R3D_IsShadowEnabled(r->sun)?1u:0u;
+    d.activeShadowMaps=R3D_IsShadowEnabled(r->sun)?r->settings.shadowCascadeCount:0u;
     for(int i=0;i<8;i++) { if(r->environments[i].used)d.liveEnvironmentMaps++; if(r->probes[i].used&&R3D_IsProbeActive(r->probes[i].probe))d.activeProbes++; }
     return d;
 }
@@ -747,6 +933,12 @@ SETexture RenderLoadTexture(Renderer *r,const char *path) {
         return 0;
     }
     strcpy(t.path,path); int i=r->textureCount++; r->textures[i]=t; return i+1;
+}
+bool RenderTextureSetSampling(Renderer *r,SETexture handle,TextureFilter filter,TextureWrap wrap) {
+    Texture2D color=Resolve(r,handle,true),data=Resolve(r,handle,false);if(!color.id||!data.id)return false;
+    if(filter<TEXTURE_FILTER_POINT||filter>TEXTURE_FILTER_ANISOTROPIC_16X||wrap<TEXTURE_WRAP_REPEAT||wrap>TEXTURE_WRAP_MIRROR_CLAMP)return false;
+    SetTextureFilter(color,filter);if(data.id!=color.id)SetTextureFilter(data,filter);
+    SetTextureWrap(color,wrap);if(data.id!=color.id)SetTextureWrap(data,wrap);return true;
 }
 static R3D_Mesh RayMesh(Mesh m) {
     R3D_Mesh empty={0};
@@ -951,7 +1143,9 @@ static bool ImportAsset(Asset *a,cgltf_data *d) {
             R3D_Material mat=R3D_GetDefaultMaterial();
             mat.orm.roughness=1; mat.orm.metalness=1;
             if(p->material) mat=a->materials[cgltf_material_index(d,p->material)];
-            a->instances[a->instanceCount++]=(Instance){a->meshes[k],NodeMatrix(node),mat};
+            unsigned materialIndex=p->material?(unsigned)cgltf_material_index(d,p->material):UINT_MAX;
+            unsigned primitiveIndex=(unsigned)a->instanceCount;
+            a->instances[a->instanceCount++]=(Instance){a->meshes[k],NodeMatrix(node),mat,materialIndex,primitiveIndex};
         }
     }
     return a->instanceCount>0;

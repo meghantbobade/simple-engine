@@ -1,6 +1,6 @@
-# Simple Engine 5.15
+# Simple Engine 5.20
 
-This version keeps the rendering Phase 5 controls and fixes R3D bloom feedback on drivers such as Intel UHD 620. Bloom downsample and upsample passes now ping-pong between separate mipmapped textures, avoiding reads from a texture object attached for rendering. Rendering effects remain opt-in; the default is linear tone mapping, exposure 1, auto exposure off, and bloom off.
+This version adds an R3D-based rendering and shader workflow for small and medium C game projects. It includes reusable PBR materials, GLB material overrides, custom surface and screen shaders, metadata-driven shader parameters, local light handles, two-cascade sun shadows, SSAO, IBL/probes, SSR, bloom, and tone mapping. Physics and animation remain separate engine modules.
 
 ## Build and run
 
@@ -12,18 +12,16 @@ setup. To build your own C game, run `scripts\build_game.bat source.c output.exe
 ```bat
 scripts\build.bat
 scripts\run_ibl_probe_showcase.bat
+lighting_showcase\run_lighting_showcase.bat
 ```
 
-The showcase combines IBL and environment probes with tone mapping, bloom, and two ordered screen passes. Controls are listed in [the rendering API guide](docs/RENDERING_API.md).
+The IBL showcase combines environment probes with tone mapping, bloom, and ordered screen passes. The lighting study shows two-cascade sun shadows, studio IBL, local lights, SSR, SSAO, and varied PBR materials. Details are in [the rendering API guide](docs/RENDERING_API.md) and [stylized shader guide](docs/STYLIZED_SHADERS_AND_RENDERING.md).
 
 Use `scripts\build_game.bat source.c output.exe` to build a game. The public umbrella header is `include/se/engine.h`; rendering declarations are in `include/se/render.h`.
 
-## Rendering additions
+## Current rendering limits
 
-- R3D tone-map modes: linear, Reinhard, filmic, ACES, and AgX.
-- Manual and temporal auto exposure controls.
-- Optional bloom mode, threshold, softness, intensity, spread, and filter radius.
-- Custom screen shader chains for scene, post, output, and final stages, with runtime enablement and ordering.
-- Capability and diagnostics queries for screen shader support and chain capacity.
-
-The raylib fallback reports these R3D-only features as unsupported.
+- R3D selects at most eight local lights for one mesh; 64 scene light handles are available.
+- Sun shadows support one or two cascades with a hard split and no transition blend. Local-light shadows are not exposed by the wrapper.
+- SSR is screen-space and cannot reflect off-screen geometry.
+- The raylib fallback reports R3D-only features as unsupported.

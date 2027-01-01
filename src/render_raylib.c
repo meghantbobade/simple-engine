@@ -55,17 +55,17 @@ static void Attach(Renderer *r,Model *m) {
     for(int i=0;i<m->materialCount;i++) m->materials[i].shader=r->shader;
 }
 RenderConfig RenderDefaults(void) { return (RenderConfig){100,true,true}; }
-RenderSettings RenderSettingsDefaults(void) { return (RenderSettings){.quality=RENDER_QUALITY_BALANCED,.resolutionScale=1.0f,.lighting=true,.shadowResolution=1024,.shadowDepthBias=0.0008f,.shadowSlopeBias=0.002f,.shadowSoftness=2,.shadowOpacity=1,.shadowDistance=80,.ssaoSampleCount=8,.ssaoRadius=0.8f,.ssaoBias=0.03f,.ssaoIntensity=1,.ssaoPower=1,.tonemap=RENDER_TONEMAP_LINEAR,.exposure=1,.tonemapWhite=1,.autoExposureMinEV=-1,.autoExposureMaxEV=1,.adaptationToBright=0.5f,.adaptationToDark=1,.bloomMode=RENDER_BLOOM_SCREEN,.bloomThreshold=1,.bloomSoftThreshold=0.5f,.bloomIntensity=0.05f,.bloomLevels=0.5f,.bloomFilterRadius=1}; }
+RenderSettings RenderSettingsDefaults(void) { return (RenderSettings){.quality=RENDER_QUALITY_BALANCED,.resolutionScale=1.0f,.lighting=true,.shadowResolution=1024,.shadowDepthBias=0.0008f,.shadowSlopeBias=0.002f,.shadowSoftness=2,.shadowOpacity=1,.shadowDistance=80,.shadowCascadeCount=1,.shadowCascadeSplit=0.25f,.ssaoSampleCount=8,.ssaoRadius=0.8f,.ssaoBias=0.03f,.ssaoIntensity=1,.ssaoPower=1,.tonemap=RENDER_TONEMAP_LINEAR,.exposure=1,.tonemapWhite=1,.autoExposureMinEV=-1,.autoExposureMaxEV=1,.adaptationToBright=0.5f,.adaptationToDark=1,.bloomMode=RENDER_BLOOM_SCREEN,.bloomThreshold=1,.bloomSoftThreshold=0.5f,.bloomIntensity=0.05f,.bloomLevels=0.5f,.bloomFilterRadius=1}; }
 RenderSettings RenderGetSettings(Renderer *r) { return r?r->settings:RenderSettingsDefaults(); }
-bool RenderSetSettings(Renderer *r,RenderSettings s) { if(!r||s.quality<RENDER_QUALITY_LOW||s.quality>RENDER_QUALITY_HIGH||s.resolutionScale!=1.0f||s.shadows||s.ssao||s.bloom||s.ibl||s.tonemap!=RENDER_TONEMAP_LINEAR||s.exposure!=1.0f||s.tonemapWhite!=1.0f||s.autoExposure)return false;r->settings=s;r->config.lighting=s.lighting;return true; }
-RenderCapabilities RenderGetCapabilities(Renderer *r) { (void)r; return (RenderCapabilities){"raylib fallback",false,false,false,false,false,false,false,4,4,0}; }
+bool RenderSetSettings(Renderer *r,RenderSettings s) { if(!r||s.quality<RENDER_QUALITY_LOW||s.quality>RENDER_QUALITY_HIGH||s.resolutionScale!=1.0f||s.shadows||s.ssao||s.bloom||s.ibl||s.ssr||s.shadowCascadeCount!=1||s.tonemap!=RENDER_TONEMAP_LINEAR||s.exposure!=1.0f||s.tonemapWhite!=1.0f||s.autoExposure)return false;r->settings=s;r->config.lighting=s.lighting;return true; }
+RenderCapabilities RenderGetCapabilities(Renderer *r) { (void)r; return (RenderCapabilities){"raylib fallback",false,false,false,false,false,false,false,4,4,0,false,false}; }
 RenderDiagnostics RenderGetDiagnostics(Renderer *r) { RenderDiagnostics d={0}; if(r) { for(int i=0;i<4;i++) if(r->lightUsed[i]&&r->lightEnabled[i])d.activeLights++; for(int i=0;i<128;i++)if(r->materialUsed[i])d.liveMaterials++; d.liveTextures=r->textureCount;d.liveModels=r->modelCount; } return d; }
 void RenderBackground(Renderer *r,Color c) { (void)r; (void)c; /* ClearBackground supplies the raylib background. */ }
 void RenderSetInstancing(Renderer *r,bool enabled) { (void)r; (void)enabled; }
 bool RenderSupportsInstancing(void) { return false; }
-MaterialSpec MaterialDefault(Color c) { return (MaterialSpec){c,0.65f,0,0,0,0,0,0}; }
-MaterialSpec MaterialMetal(Color c) { return (MaterialSpec){c,0.28f,1,0,0,0,0,0}; }
-MaterialSpec MaterialMatte(Color c) { return (MaterialSpec){c,0.95f,0,0,0,0,0,0}; }
+MaterialSpec MaterialDefault(Color c) { return (MaterialSpec){.color=c,.roughness=0.65f,.normalScale=1.0f}; }
+MaterialSpec MaterialMetal(Color c) { return (MaterialSpec){.color=c,.roughness=0.28f,.metallic=1.0f,.normalScale=1.0f}; }
+MaterialSpec MaterialMatte(Color c) { return (MaterialSpec){.color=c,.roughness=0.95f,.normalScale=1.0f}; }
 Renderer *RenderCreate(RenderConfig config) {
     if(!IsWindowReady()) return NULL;
     Renderer *r=calloc(1,sizeof(*r)); if(!r) return NULL;
@@ -160,26 +160,42 @@ bool RenderMaterialSetVector2(Renderer *r,SEMaterial h,const char *n,Vector2 v) 
 bool RenderMaterialSetVector3(Renderer *r,SEMaterial h,const char *n,Vector3 v) { (void)r;(void)h;(void)n;(void)v;return false; }
 bool RenderMaterialSetVector4(Renderer *r,SEMaterial h,const char *n,Vector4 v) { (void)r;(void)h;(void)n;(void)v;return false; }
 bool RenderMaterialSetTexture(Renderer *r,SEMaterial h,const char *n,SETexture t) { (void)r;(void)h;(void)n;(void)t;return false; }
+bool RenderDrawGLBMaterialSlot(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { (void)r;(void)id;(void)index;(void)t;(void)h;return false; }
+bool RenderDrawGLBWithMaterialSlotOverride(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { (void)r;(void)id;(void)index;(void)t;(void)h;return false; }
+bool RenderDrawGLBPrimitiveMaterial(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { (void)r;(void)id;(void)index;(void)t;(void)h;return false; }
+bool RenderDrawGLBWithPrimitiveOverride(Renderer *r,unsigned int id,unsigned index,SETransform t,SEMaterial h) { (void)r;(void)id;(void)index;(void)t;(void)h;return false; }
 bool RenderMaterialSave(Renderer *r,SEMaterial h,const char *path,char *error,size_t cap) {
     unsigned i; if(!RayMat(r,h,&i)||!path) { if(error&&cap)snprintf(error,cap,"Invalid material or path");return false; }
-    MaterialSpec m=r->savedMaterials[i]; if(m.texture||m.normalTexture||m.occlusionTexture) { if(error&&cap)snprintf(error,cap,"Fallback material files currently require texture handles to be unset");return false; }
+    MaterialSpec m=r->savedMaterials[i];
+    SETexture handles[4]={m.texture,m.normalTexture,m.occlusionTexture,m.emissionTexture};const char *paths[4]={NULL,NULL,NULL,NULL};
+    for(int k=0;k<4;k++)if(handles[k]){if(handles[k]&0x80000000u||handles[k]>(unsigned)r->textureCount){if(error&&cap)snprintf(error,cap,"Fallback material cannot serialize embedded GLB texture handles");return false;}paths[k]=r->textures[handles[k]-1].path;}
     FILE *f=fopen(path,"w"); if(!f){if(error&&cap)snprintf(error,cap,"Cannot open material file");return false;}
-    int ok=fprintf(f,"SE_MATERIAL 2\n%u %u %u %u %.9g %.9g %.9g\n-\n-\n-\n-\n",m.color.r,m.color.g,m.color.b,m.color.a,m.roughness,m.metallic,m.emission)>0;
+    int ok=fprintf(f,"SE_MATERIAL 4\n%u %u %u %u %.9g %.9g %.9g %.9g\n",m.color.r,m.color.g,m.color.b,m.color.a,m.roughness,m.metallic,m.emission,m.normalScale)>0;
+    for(int k=0;ok&&k<3;k++)ok=fprintf(f,"%s\n",paths[k]?paths[k]:"-")>0;
+    if(ok)ok=fprintf(f,"-\n%s\n0\n",paths[3]?paths[3]:"-")>0;
     if(fclose(f))ok=0;
     if(error&&cap)snprintf(error,cap,"%s",ok?"":"Material write failed");
     return ok!=0;
 }
 SEMaterial RenderMaterialLoad(Renderer *r,const char *path,char *error,size_t cap) {
     FILE *f=path?fopen(path,"r"):NULL;if(!r||!f){if(error&&cap)snprintf(error,cap,"Cannot open material file");return 0;}
-    char magic[32],paths[4][1024];int version;unsigned cr,cg,cb,ca;float rough,metal,emission;
-    bool ok=fscanf(f,"%31s %d",magic,&version)==2&&!strcmp(magic,"SE_MATERIAL")&&version==2&&fscanf(f,"%u %u %u %u %f %f %f",&cr,&cg,&cb,&ca,&rough,&metal,&emission)==7&&cr<=255&&cg<=255&&cb<=255&&ca<=255;
+    char magic[32],paths[5][1024]={{0}};int version=0;unsigned cr,cg,cb,ca;float rough,metal,emission,normalScale=1;
+    bool ok=fscanf(f,"%31s %d",magic,&version)==2&&!strcmp(magic,"SE_MATERIAL")&&(version==2||version==3||version==4);
+    if(ok&&version>=4)ok=fscanf(f,"%u %u %u %u %f %f %f %f",&cr,&cg,&cb,&ca,&rough,&metal,&emission,&normalScale)==8;
+    else if(ok)ok=fscanf(f,"%u %u %u %u %f %f %f",&cr,&cg,&cb,&ca,&rough,&metal,&emission)==7;
     int ch=fgetc(f);if(ch=='\r')ch=fgetc(f);if(ch!='\n')ok=false;
-    for(int i=0;i<4&&ok;i++){if(!fgets(paths[i],sizeof(paths[i]),f))ok=false;else if(strcmp(paths[i],"-\n")&&strcmp(paths[i],"-\r\n"))ok=false;}
-    fclose(f);if(!ok){if(error&&cap)snprintf(error,cap,"Material file malformed");return 0;}
-    MaterialSpec m=MaterialDefault((Color){cr,cg,cb,ca});m.roughness=rough;m.metallic=metal;m.emission=emission;return RenderMaterialCreate(r,m);
+    int pathCount=version>=4?5:4;for(int k=0;k<pathCount&&ok;k++){if(!fgets(paths[k],sizeof(paths[k]),f))ok=false;else{size_t n=strlen(paths[k]);while(n&&(paths[k][n-1]=='\n'||paths[k][n-1]=='\r'))paths[k][--n]=0;}}
+    unsigned uniforms=0;if(ok&&version>=3){if(fscanf(f,"%u",&uniforms)!=1||uniforms!=0)ok=false;}
+    fclose(f);if(!ok||cr>255||cg>255||cb>255||ca>255){if(error&&cap)snprintf(error,cap,"Material file malformed or unsupported by raylib fallback");return 0;}
+    MaterialSpec m=MaterialDefault((Color){cr,cg,cb,ca});m.roughness=rough;m.metallic=metal;m.emission=emission;m.normalScale=normalScale;
+    int pathIndex[4]={0,1,2,4};SETexture *target[4]={&m.texture,&m.normalTexture,&m.occlusionTexture,&m.emissionTexture};for(int k=0;k<4;k++)if(paths[pathIndex[k]][0]&&strcmp(paths[pathIndex[k]],"-")){*target[k]=RenderLoadTexture(r,paths[pathIndex[k]]);if(!*target[k]){if(error&&cap)snprintf(error,cap,"Cannot load material texture: %s",paths[pathIndex[k]]);return 0;}}
+    return RenderMaterialCreate(r,m);
 }
 SESurfaceShader RenderLoadSurfaceShader(Renderer *r,const char *path,RenderReport *report) { (void)r;(void)path;if(report){report->ok=false;snprintf(report->message,sizeof(report->message),"Custom surface shaders are unsupported by the raylib fallback");}return 0; }
 bool RenderReleaseSurfaceShader(Renderer *r,SESurfaceShader h) { (void)r;(void)h;return false; }
+unsigned RenderSurfaceShaderPropertyCount(Renderer *r,SESurfaceShader h) { (void)r;(void)h;return 0; }
+bool RenderSurfaceShaderPropertyGet(Renderer *r,SESurfaceShader h,unsigned i,RenderShaderProperty *out) { (void)r;(void)h;(void)i;(void)out;return false; }
+bool RenderReloadSurfaceShader(Renderer *r,SESurfaceShader h,RenderReport *report) { (void)r;(void)h;if(report){report->ok=false;snprintf(report->message,sizeof(report->message),"Custom surface shaders are unsupported by the raylib fallback");}return false; }
 SEScreenShader RenderLoadScreenShader(Renderer *r,const char *path,RenderScreenStage stage,int order,RenderReport *report) { (void)r;(void)path;(void)stage;(void)order;if(report){report->ok=false;snprintf(report->message,sizeof(report->message),"Custom screen shaders are unsupported by the raylib fallback");}return 0; }
 bool RenderScreenShaderSetEnabled(Renderer *r,SEScreenShader h,bool enabled) { (void)r;(void)h;(void)enabled;return false; }
 bool RenderScreenShaderSetOrder(Renderer *r,SEScreenShader h,int order) { (void)r;(void)h;(void)order;return false; }
@@ -272,9 +288,10 @@ static void DrawMapped(Renderer *r,Model *m,Matrix matrix,MaterialSpec mat,const
     SetShaderValue(r->shader,r->props,&props,SHADER_UNIFORM_VEC3);
     Texture2D base=ResolveTexture(r,mat.texture),normal=ResolveTexture(r,mat.normalTexture);
     Texture2D occlusion=ResolveTexture(r,mat.occlusionTexture);
+    Texture2D emissionTexture=ResolveTexture(r,mat.emissionTexture);
     float flags[2]={normal.id?1.0f:0.0f,occlusion.id?1.0f:0.0f};
     Vector3 mapFlags={flags[0],flags[1],0};
-    Vector3 emission={0}; float hasEmission=0;
+    Vector3 emission={0}; float hasEmission=emissionTexture.id?1.0f:0.0f;
     if(maps) {
         mapFlags=(Vector3){maps->tex[1].id?1:0,maps->tex[2].id?1:0,maps->tex[3].id?1:0};
         emission=maps->emission; hasEmission=maps->tex[4].id?1.0f:0.0f;
@@ -287,7 +304,7 @@ static void DrawMapped(Renderer *r,Model *m,Matrix matrix,MaterialSpec mat,const
     m->transform=matrix;
     for(int i=0;i<m->materialCount;i++) {
         m->materials[i].maps[MATERIAL_MAP_METALNESS].texture=maps?maps->tex[3]:(Texture2D){0};
-        m->materials[i].maps[MATERIAL_MAP_EMISSION].texture=maps?maps->tex[4]:(Texture2D){0};
+        m->materials[i].maps[MATERIAL_MAP_EMISSION].texture=maps?maps->tex[4]:emissionTexture;
         m->materials[i].maps[MATERIAL_MAP_NORMAL].texture=normal;
         m->materials[i].maps[MATERIAL_MAP_OCCLUSION].texture=occlusion;
         if(maps) {
@@ -547,6 +564,11 @@ static Texture2D ResolveTexture(Renderer *r,SETexture id) {
     unsigned slot=(id>>6)&15u,gen=(id>>10)&0x001fffffu,index=id&63u;
     GLBAsset *a=r->assets[slot];
     return a && r->assetGeneration[slot]==gen && index<(unsigned)a->imageCount?a->images[index]:(Texture2D){0};
+}
+bool RenderTextureSetSampling(Renderer *r,SETexture handle,TextureFilter filter,TextureWrap wrap) {
+    Texture2D texture=ResolveTexture(r,handle);if(!texture.id)return false;
+    if(filter<TEXTURE_FILTER_POINT||filter>TEXTURE_FILTER_ANISOTROPIC_16X||wrap<TEXTURE_WRAP_REPEAT||wrap>TEXTURE_WRAP_MIRROR_CLAMP)return false;
+    SetTextureFilter(texture,filter);SetTextureWrap(texture,wrap);return true;
 }
 void RenderReleaseGLB(Renderer *r,GLBAssetID id) {
     int i; GLBAsset *a=AssetFor(r,id,&i); if(!a) return;

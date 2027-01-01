@@ -395,6 +395,8 @@ R3DAPI void R3D_SetLightOuterCutOff(R3D_Light id, float degrees);
 
 /** Set directional shadow map resolution before its first shadow layer is allocated. */
 R3DAPI bool R3D_SetDirectionalShadowMapResolution(int resolution);
+/* Sets one or two stable directional shadow cascades; split is a fraction of range. */
+R3DAPI bool R3D_SetDirectionalShadowCascades(int count, float split);
 R3DAPI int R3D_GetDirectionalShadowMapResolution(void);
 
 /**

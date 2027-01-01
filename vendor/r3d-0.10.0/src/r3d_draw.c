@@ -735,6 +735,10 @@ void upload_light_array_block_for_mesh(const r3d_render_call_t* call, bool shado
         data->shadowSlopeBias = light->shadowSlopeBias;
         data->shadowLayer = shadow ? light->shadowLayer : -1;
         data->type = light->type;
+        data->viewProj2 = MatrixTranspose(light->viewProj[1]);
+        data->cascadeSplit = light->cascadeSplit;
+        data->shadowLayer2 = shadow && light->type == R3D_LIGHT_DIR ? light->shadowLayers[1] : -1;
+        data->cascadeCount = data->shadowLayer2 >= 0 ? 2 : 1;
 
         if (++lights.uNumLights == R3D_MAX_LIGHT_FORWARD_PER_MESH) {
             break;
@@ -1498,15 +1502,19 @@ void pass_scene_shadow(void)
             }
         }
         else {
-            r3d_light_shadow_bind_fbo(light->type, light->shadowLayer, 0);
-            glClear(GL_DEPTH_BUFFER_BIT);
+            int cascadeCount = light->type == R3D_LIGHT_DIR && light->shadowLayers[1] >= 0 ? 2 : 1;
+            for (int cascade = 0; cascade < cascadeCount; cascade++) {
+                int layer = light->type == R3D_LIGHT_DIR ? light->shadowLayers[cascade] : light->shadowLayer;
+                r3d_light_shadow_bind_fbo(light->type, layer, 0);
+                glClear(GL_DEPTH_BUFFER_BIT);
 
-            const R3D_Frustum* frustum = &light->frustum[0];
-            r3d_render_cull_groups(frustum);
+                const R3D_Frustum* frustum = &light->frustum[cascade];
+                r3d_render_cull_groups(frustum);
 
-            R3D_RENDER_FOR_EACH(call, COND, frustum, R3D_RENDER_PACKLIST_SHADOW) {
-                if (r3d_render_should_cast_shadow(call)) {
-                    raster_depth(call, &light->viewProj[0], light);
+                R3D_RENDER_FOR_EACH(call, COND, frustum, R3D_RENDER_PACKLIST_SHADOW) {
+                    if (r3d_render_should_cast_shadow(call)) {
+                        raster_depth(call, &light->viewProj[cascade], light);
+                    }
                 }
             }
         }
@@ -2062,6 +2070,10 @@ void pass_deferred_lights(void)
             .shadowSlopeBias = light->shadowSlopeBias,
             .shadowLayer = light->shadowLayer,
             .type = light->type,
+            .viewProj2 = MatrixTranspose(light->viewProj[1]),
+            .cascadeSplit = light->cascadeSplit,
+            .shadowLayer2 = light->type == R3D_LIGHT_DIR ? light->shadowLayers[1] : -1,
+            .cascadeCount = light->type == R3D_LIGHT_DIR && light->shadowLayers[1] >= 0 ? 2 : 1,
         };
         r3d_shader_set_uniform_block(R3D_SHADER_BLOCK_LIGHT, &data);
 

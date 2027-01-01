@@ -14,7 +14,7 @@
 /* === Macros === */
 
 #if defined(NUM_FORWARD_LIGHTS)
-#   define DECL_SHADOW_DIR(name)  float name(int lightIndex, vec4 Pls, float Zvs, float NdotL, mat2 diskRot)
+#   define DECL_SHADOW_DIR(name)  float name(int lightIndex, vec3 Pws, float Zvs, float NdotL, mat2 diskRot)
 #   define DECL_SHADOW_SPOT(name) float name(int lightIndex, vec4 Pls, float NdotL, mat2 diskRot)
 #   define DECL_SHADOW_OMNI(name) float name(int lightIndex, vec3 Pws, float NdotL, mat2 diskRot)
 #   define LIGHT uLights[lightIndex]
@@ -68,6 +68,10 @@ struct Light {
     float shadowSlopeBias;
     int shadowLayer;        //< less than zero if no shadows
     int type;
+    mat4 viewProj2;
+    float cascadeSplit;
+    int shadowLayer2;
+    int cascadeCount;
 };
 
 /* === Uniform Block === */
@@ -120,9 +124,9 @@ mat2 L_ShadowDebandingMatrix(vec2 fragCoord)
 
 DECL_SHADOW_DIR(L_SampleShadowDir)
 {
-#if !defined(NUM_FORWARD_LIGHTS)
-    vec4 Pls = LIGHT.viewProj * vec4(Pws, 1.0);
-#endif
+    bool farCascade = LIGHT.shadowLayer2 >= 0 && Zvs > LIGHT.cascadeSplit;
+    vec4 Pls = (farCascade ? LIGHT.viewProj2 : LIGHT.viewProj) * vec4(Pws, 1.0);
+    int layer = farCascade ? LIGHT.shadowLayer2 : LIGHT.shadowLayer;
 
     vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
     float bias = LIGHT.shadowDepthBias + LIGHT.shadowSlopeBias * (1.0 - NdotL);
@@ -131,7 +135,7 @@ DECL_SHADOW_DIR(L_SampleShadowDir)
     float shadow = 0.0;
     for (int i = 0; i < SHADOW_SAMPLES; ++i) {
         vec2 offset = diskRot * VOGEL_DISK[i] * LIGHT.shadowSoftness;
-        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, LIGHT.shadowLayer, compareDepth));
+        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, layer, compareDepth));
     }
     shadow /= float(SHADOW_SAMPLES);
 

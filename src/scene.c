@@ -4,6 +4,16 @@
 #include <stdlib.h>
 #include <math.h>
 #include <ctype.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define Rectangle WinRectangle
+#define CloseWindow WinCloseWindow
+#define ShowCursor WinShowCursor
+#include <windows.h>
+#undef Rectangle
+#undef CloseWindow
+#undef ShowCursor
+#endif
 
 static void WriteName(FILE *f,const char *name) {
     if(!*name) { fputs("-",f); return; }
@@ -54,40 +64,56 @@ static bool ReadSlot(FILE *f,Record *r) {
 static bool WriteComponents(FILE *f,World *w,const bool *selected) {
     int count=0;
     for(int k=0;k<COMPONENT_CAP;k++) if(w->components[k].size) count++;
-    if(fprintf(f,"SE_COMPONENTS %d\n",count)<0) return false;
+    if(fprintf(f,"SE_COMPONENTS 2 %d\n",count)<0) return false;
     for(int k=0;k<COMPONENT_CAP;k++) {
         ComponentStore *c=&w->components[k]; if(!c->size) continue;
         int n=0;
         for(int i=0;i<CAP;i++) if(c->present[i] && w->slots[i].used && (!selected || selected[i])) n++;
-        if(fprintf(f,"%s %u %d\n",c->name,(unsigned)c->size,n)<0) return false;
+        if(fprintf(f,"%s %u %u %d %d\n",c->name,(unsigned)c->size,c->schemaVersion,c->serialize?1:0,n)<0) return false;
         for(int i=0;i<CAP;i++) if(c->present[i] && w->slots[i].used && (!selected || selected[i])) {
-            if(fprintf(f,"%d ",i+1)<0) return false;
-            for(size_t j=0;j<c->size;j++)
-                if(fprintf(f,"%02x",c->data[i*c->size+j])<0) return false;
-            if(fputc('\n',f)==EOF) return false;
+            const char *payload=(const char *)(c->data+i*c->size); size_t len=c->size; char *owned=NULL;
+            if(c->serialize) { len=c->serialize(payload,NULL,0,c->serializerUser); if(len>1024*1024) return false; owned=malloc(len+1); if(!owned)return false; if(c->serialize(payload,owned,len+1,c->serializerUser)!=len){free(owned);return false;} payload=owned; }
+            if(fprintf(f,"%d %u ",i+1,(unsigned)len)<0){free(owned);return false;}
+            for(size_t j=0;j<len;j++) if(fprintf(f,"%02x",(unsigned char)payload[j])<0){free(owned);return false;}
+            free(owned); if(fputc('\n',f)==EOF)return false;
         }
     }
     return true;
 }
 static bool ReadComponents(FILE *f,World *w,Entity *ids) {
-    char magic[32]; int count;
+    char magic[32],header[96]; int count=0,version=1;
     int got=fscanf(f,"%31s",magic);
     if(got==EOF) return true; /* earlier files have no component section */
-    if(got!=1 || strcmp(magic,"SE_COMPONENTS") || fscanf(f,"%d",&count)!=1 || count<0 || count>COMPONENT_CAP) return false;
+    if(got!=1 || strcmp(magic,"SE_COMPONENTS") || !fgets(header,sizeof(header),f)) return false;
+    int first=0,second=0; char extra=0;
+    int parsed=sscanf(header," %d %d %c",&first,&second,&extra);
+    if(parsed==1) { version=1; count=first; }
+    else if(parsed==2) { version=first; count=second; }
+    else return false;
+    if(count<0||count>COMPONENT_CAP)return false;
     for(int k=0;k<count;k++) {
-        char name[48]; unsigned size; int n;
-        if(fscanf(f,"%47s %u %d",name,&size,&n)!=3 || !size || size>4096 || n<0 || n>CAP) return false;
-        int type=component.registerType(w,name,size); if(!type) return false;
+        char name[48]; unsigned size,schema=0; int mode=0,n;
+        int fields= version==1 ? fscanf(f,"%47s %u %d",name,&size,&n) : fscanf(f,"%47s %u %u %d %d",name,&size,&schema,&mode,&n);
+        if(fields!=(version==1?3:5)||!size||size>4096||n<0||n>CAP||(mode!=0&&mode!=1))return false;
+        int type=mode?ComponentRegisterSerializedByName(w,name,size,schema):component.registerType(w,name,size); if(!type)return false;
         for(int j=0;j<n;j++) {
-            int index; if(fscanf(f,"%d",&index)!=1 || index<1 || index>CAP || !ids[index]) return false;
+            int index; unsigned len;
+            if(version==1) { if(fscanf(f,"%d",&index)!=1) return false; len=size; }
+            else if(fscanf(f,"%d %u",&index,&len)!=2||len>1024*1024)return false;
+            if(index<1||index>CAP||!ids[index]||(!mode&&len!=size))return false;
             unsigned char *data=component.add(w,ids[index],type); if(!data) return false;
-            for(unsigned b=0;b<size;b++) {
+            char *payload=malloc((size_t)len+1); if(!payload)return false;
+            for(unsigned b=0;b<len;b++) {
                 int hi=fgetc(f);
                 if(b==0) { while(hi==' ' || hi=='\n' || hi=='\r' || hi=='\t') hi=fgetc(f); }
                 int lo=fgetc(f);
-                if(hi==EOF || lo==EOF || !isxdigit((unsigned char)hi) || !isxdigit((unsigned char)lo)) return false;
-                char pair[3]={(char)hi,(char)lo,0}; data[b]=(unsigned char)strtoul(pair,NULL,16);
+                if(hi==EOF||lo==EOF||!isxdigit((unsigned char)hi)||!isxdigit((unsigned char)lo)){free(payload);return false;}
+                char pair[3]={(char)hi,(char)lo,0}; payload[b]=(char)strtoul(pair,NULL,16);
             }
+            payload[len]=0;
+            if(mode) { ComponentStore *c=&w->components[type-1]; if(!c->deserialize(data,payload,len,schema,c->serializerUser)){free(payload);return false;} }
+            else memcpy(data,payload,size);
+            free(payload);
         }
     }
     return true;
@@ -219,9 +245,21 @@ static bool ReadJoints(FILE *f,World *w,Entity *ids) {
     }
     return true;
 }
+static bool ReplaceSavedFile(const char *temporary,const char *path) {
+#ifdef _WIN32
+    return MoveFileExA(temporary,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+#else
+    return rename(temporary,path)==0;
+#endif
+}
+static bool MakeTemporaryPath(const char *path,char *out,size_t capacity) {
+    int n=snprintf(out,capacity,"%s.tmp",path);
+    return n>0&&(size_t)n<capacity;
+}
 static bool Save(World *w,const char *path) {
     if(!w || !path) return false;
-    FILE *f=fopen(path,"w"); if(!f) return false;
+    char temporary[4096]; if(!MakeTemporaryPath(path,temporary,sizeof(temporary)))return false;
+    FILE *f=fopen(temporary,"w"); if(!f) return false;
     int count=0; for(int i=0;i<CAP;i++) if(w->slots[i].used) count++;
     bool ok=fprintf(f,"SE_SCENE 1 %d\n",count)>0;
     for(int i=0;i<CAP && ok;i++) if(w->slots[i].used) {
@@ -233,6 +271,8 @@ static bool Save(World *w,const char *path) {
     if(ok) ok=WriteRuntimePhysics(f,w,NULL);
     if(ok) ok=WriteJoints(f,w,NULL);
     if(fclose(f)) ok=false;
+    if(ok) ok=ReplaceSavedFile(temporary,path);
+    if(!ok) remove(temporary);
     return ok;
 }
 static void LoadError(char *error,size_t capacity,const char *message) {
@@ -280,7 +320,8 @@ static bool SavePrefab(World *w,Entity e,const char *path) {
     if(!GetSlot(w,e) || !path) return false;
     bool selected[CAP]={0}; MarkTree(w,e,selected);
     int count=0; for(int i=0;i<CAP;i++) if(selected[i]) count++;
-    FILE *f=fopen(path,"w"); if(!f) return false;
+    char temporary[4096]; if(!MakeTemporaryPath(path,temporary,sizeof(temporary)))return false;
+    FILE *f=fopen(temporary,"w"); if(!f) return false;
     /* Root is written first so the loader can identify it. */
     int root=(int)(e&65535u)-1;
     bool ok=fprintf(f,"SE_TREE 1 %d\n",count)>0 && WriteSlot(f,&w->slots[root],root+1,0);
@@ -291,6 +332,8 @@ static bool SavePrefab(World *w,Entity e,const char *path) {
     if(ok) ok=WriteRuntimePhysics(f,w,selected);
     if(ok) ok=WriteJoints(f,w,selected);
     if(fclose(f)) ok=false;
+    if(ok) ok=ReplaceSavedFile(temporary,path);
+    if(!ok) remove(temporary);
     return ok;
 }
 static Entity SpawnPrefab(World *w,const char *path,SETransform t) {
@@ -306,7 +349,11 @@ static Entity SpawnPrefab(World *w,const char *path,SETransform t) {
     if(needed>freeSlots || !needed) { WorldDestroy(tree); return 0; }
     int types[COMPONENT_CAP]={0};
     for(int k=0;k<COMPONENT_CAP;k++) if(tree->components[k].size) {
-        types[k]=component.registerType(w,tree->components[k].name,tree->components[k].size);
+        ComponentStore *source=&tree->components[k];
+        if(source->serialize&&source->deserialize)
+            types[k]=component.registerSerializableType(w,source->name,source->size,source->schemaVersion,
+                source->serialize,source->deserialize,source->serializerUser);
+        else types[k]=component.registerType(w,source->name,source->size);
         if(!types[k]) { WorldDestroy(tree); return 0; }
     }
     for(int i=0;i<CAP;i++) if(tree->slots[i].used) {

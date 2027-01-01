@@ -2,6 +2,7 @@ build/
 .deps/
 *.exe
 *.png
+!assets/shaders/stylized/teal_warm_lut.png
 vendor/r3d-v0.10.0.zip
 tools/glb/node_modules/
 vendor/r3d-0.10.0/examples/

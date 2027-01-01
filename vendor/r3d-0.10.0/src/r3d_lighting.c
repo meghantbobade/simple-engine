@@ -10,6 +10,7 @@
 #include <r3d_config.h>
 #include <raymath.h>
 #include <stddef.h>
+#include <math.h>
 #include <rlgl.h>
 
 #include "./modules/r3d_light.h"
@@ -204,6 +205,10 @@ void R3D_SetLightRange(R3D_Light id, float range)
 
     light->state.matrixShouldBeUpdated = true;
     light->range = range;
+    if (light->type == R3D_LIGHT_DIR) {
+        light->cascadeSplit = range * R3D_LIGHT_DIR_CASCADE_SPLIT;
+        light->state.shadowShouldBeUpdated = true;
+    }
 }
 
 float R3D_GetLightAttenuation(R3D_Light id)
@@ -271,6 +276,24 @@ bool R3D_SetDirectionalShadowMapResolution(int resolution)
     if (resolution < 256 || resolution > 8192 || (resolution & (resolution - 1)) != 0) return false;
     if (R3D_MOD_LIGHT.shadowPools[R3D_LIGHT_DIR].totalLayers > 0 && resolution != R3D_LIGHT_DIR_SHADOW_SIZE) return false;
     R3D_LIGHT_DIR_SHADOW_SIZE = resolution;
+    return true;
+}
+
+bool R3D_SetDirectionalShadowCascades(int count, float split)
+{
+    if ((count != 1 && count != 2) || !isfinite(split) || split <= 0.05f || split >= 0.95f) return false;
+    if (count == R3D_LIGHT_DIR_CASCADE_COUNT && fabsf(split - R3D_LIGHT_DIR_CASCADE_SPLIT) < 1e-6f) return true;
+    r3d_light_array_t* valid = &R3D_MOD_LIGHT.arrays[R3D_LIGHT_ARRAY_VALID];
+    for (int i = 0; i < valid->count; i++) {
+        r3d_light_t* light = &R3D_MOD_LIGHT.lights[valid->lights[i]];
+        if (light->type == R3D_LIGHT_DIR && light->shadowLayer >= 0) r3d_light_disable_shadows(light);
+    }
+    R3D_LIGHT_DIR_CASCADE_COUNT = count;
+    R3D_LIGHT_DIR_CASCADE_SPLIT = split;
+    for (int i = 0; i < valid->count; i++) {
+        r3d_light_t* light = &R3D_MOD_LIGHT.lights[valid->lights[i]];
+        if (light->type == R3D_LIGHT_DIR && !r3d_light_enable_shadows(light)) return false;
+    }
     return true;
 }
 

@@ -89,9 +89,14 @@ foreach ($s in $sources) {
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $s" }
     $objects += $o
 }
+$cxx=Join-Path $toolbin "g++.exe"
+$worldOwnerObject="$obj/engine_world.o"
+& $cxx -std=c++17 -Wall -Wextra -O2 @include -c "src/engine_world.cpp" -o $worldOwnerObject
+if ($LASTEXITCODE -ne 0) { throw "Compilation failed: engine_world.cpp" }
+$objects += $worldOwnerObject
 & $ar rcs "$lib/libse3.a" @objects
 if ($LASTEXITCODE -ne 0) { throw "Archive failed." }
-Write-Host "Built SE 5.15 agent build runner and engine library ($Backend / $Physics)."
+Write-Host "Built SE 5.20 engine library ($Backend / $Physics)."
 if ($LibOnly) { exit 0 }
 $links=@("-L$lib","-lse3")
 if ($Physics -eq "box3d") { $links+=@("-Lbuild/box3d-native/src","-lbox3d") }
@@ -99,7 +104,7 @@ if ($Backend -eq "r3d") {
     $links+=@("-Lbuild/r3d/lib","-lr3d")
     if (Test-Path "build/r3d/lib/libassimp.a") { $links+=@("-lassimp","-lzlibstatic","-lstdc++") }
 }
-$links+=@("-L$ray/lib","-lraylib","-lopengl32","-lgdi32","-lwinmm","-static")
+$links+=@("-L$ray/lib","-lraylib","-lopengl32","-lgdi32","-lwinmm","-lstdc++","-static")
 $targets=@{
     "examples/demo.c"="se3_demo"; "tests/test.c"="se3_test"; "tests/asset_test.c"="asset_test";
     "examples/showcase.c"="se3_showcase"; "examples/fps_courtyard.c"="fps_courtyard";

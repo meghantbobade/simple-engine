@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SE_VERSION "5.15"
+#define SE_VERSION "5.20"
 typedef uint32_t Entity;
 typedef uint32_t JointID;
 typedef uint32_t JointID;

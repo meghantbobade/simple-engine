@@ -465,13 +465,13 @@ int PhysicsOverlapCapsule(World *w,Vector3 p,float radius,float halfSegment,Vect
     b3ShapeProxy proxy={points,2,radius};
     return OverlapProxy(w,p,&proxy,qf,out,cap);
 }
-typedef struct { World *world; RayHit hit; float length; bool found,includeTriggers; } CastContext;
+typedef struct { World *world; RayHit hit; float length; bool found,includeTriggers; Entity ignoreEntity; } CastContext;
 static float CastResult(b3ShapeId shape,b3Pos point,b3Vec3 normal,float fraction,uint64_t material,
                         int triangle,int child,void *context) {
     (void)material; (void)triangle; (void)child;
     CastContext *c=context;
     Entity e=ShapeEntity(c->world,shape);
-    if(!e) return -1;
+    if(!e||e==c->ignoreEntity) return -1;
     if(!c->includeTriggers && b3Shape_IsSensor(shape)) return -1;
     c->hit=(RayHit){e,R(point),R(normal),fraction*c->length};
     c->found=true;
@@ -485,7 +485,7 @@ bool PhysicsCastSphere(World *w,Vector3 p,float radius,Vector3 translation,uint3
     b3ShapeProxy proxy={&point,1,radius};
     b3QueryFilter filter=b3DefaultQueryFilter();
     filter.categoryBits=UINT64_MAX; filter.maskBits=mask;
-    CastContext context={w,{0},length,false,true};
+    CastContext context={w,{0},length,false,true,0};
     b3World_CastShape(s->world,B(p),&proxy,B(translation),filter,CastResult,&context);
     if(context.found && out) *out=context.hit;
     return context.found;
@@ -496,10 +496,15 @@ static bool CastProxy(World *w,Vector3 p,b3ShapeProxy *proxy,Vector3 translation
     Sync(w);
     b3QueryFilter filter=b3DefaultQueryFilter();
     filter.categoryBits=UINT64_MAX; filter.maskBits=qf.layerMask;
-    CastContext context={w,{0},length,false,qf.includeTriggers};
+    CastContext context={w,{0},length,false,qf.includeTriggers,qf.ignoreEntity};
     b3World_CastShape(s->world,B(p),proxy,B(translation),filter,CastResult,&context);
     if(context.found && out) *out=context.hit;
     return context.found;
+}
+bool PhysicsCastSphereFiltered(World *w,Vector3 center,float radius,Vector3 translation,PhysicsQueryFilter qf,RayHit *out) {
+    if(!isfinite(radius)||radius<=0) return false;
+    b3Vec3 point={0,0,0}; b3ShapeProxy proxy={&point,1,radius};
+    return CastProxy(w,center,&proxy,translation,qf,out);
 }
 bool PhysicsCastBox(World *w,Vector3 p,Vector3 h,Vector3 rotation,Vector3 d,PhysicsQueryFilter qf,RayHit *out) {
     if(h.x<=0||h.y<=0||h.z<=0) return false;
@@ -816,6 +821,13 @@ void PhysicsStep(World *w,float dt) {
         sleeping,counters.islandCount,s->substeps,b3World_GetWorkerCount(s->world)
     };
 }
+static bool BoxBackendInitialize(World *w,int workers) {
+    if(workers<1 || workers>8) return false;
+    w->physicsWorkers=workers;
+    return BoxWorldInit(w);
+}
+static const SEPhysicsBackend BOX3D_BACKEND={BoxBackendInitialize,BoxWorldDestroy,PhysicsStep,"Box3D 0.1.0",true};
+const SEPhysicsBackend *SEPhysicsBackendGet(void) { return &BOX3D_BACKEND; }
 PhysicsStats PhysicsGetStats(World *w) { return w?(PhysicsStats){w->pairCount,w->contactCount}:(PhysicsStats){0}; }
 PhysicsMetrics PhysicsGetMetrics(World *w) { return w?w->metrics:(PhysicsMetrics){0}; }
 int PhysicsGetContacts(World *w,PhysicsContact *out,int cap) {

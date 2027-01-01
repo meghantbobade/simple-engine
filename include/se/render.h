@@ -15,10 +15,24 @@ typedef struct {
     bool ok;
     char message[256];
 } RenderReport;
+typedef enum {
+    RENDER_SHADER_FLOAT, RENDER_SHADER_INT, RENDER_SHADER_BOOL,
+    RENDER_SHADER_VECTOR2, RENDER_SHADER_VECTOR3, RENDER_SHADER_VECTOR4,
+    RENDER_SHADER_COLOR, RENDER_SHADER_TEXTURE
+} RenderShaderPropertyType;
+typedef struct {
+    char name[64];
+    char label[96];
+    RenderShaderPropertyType type;
+    Vector4 defaultValue;
+    Vector4 minimum, maximum;
+    bool hasRange;
+} RenderShaderProperty;
 typedef struct {
     const char *backend;
     bool customSurfaceShaders,screenShaders,shadows,ssao,bloom,ibl,instancing;
     unsigned maxSceneLights,maxLightsPerMesh,maxScreenShadersPerStage;
+    bool screenSpaceReflections,directionalShadowCascades;
 } RenderCapabilities;
 typedef enum { RENDER_QUALITY_LOW,RENDER_QUALITY_BALANCED,RENDER_QUALITY_HIGH } RenderQuality;
 typedef enum { RENDER_TONEMAP_LINEAR,RENDER_TONEMAP_REINHARD,RENDER_TONEMAP_FILMIC,RENDER_TONEMAP_ACES,RENDER_TONEMAP_AGX } RenderTonemap;
@@ -30,6 +44,8 @@ typedef struct {
     bool lighting,shadows,ssao,bloom,ibl;
     unsigned shadowResolution;
     float shadowDepthBias,shadowSlopeBias,shadowSoftness,shadowOpacity,shadowDistance;
+    unsigned shadowCascadeCount;
+    float shadowCascadeSplit;
     int ssaoSampleCount;
     float ssaoRadius,ssaoBias,ssaoIntensity,ssaoPower;
     RenderTonemap tonemap;
@@ -38,6 +54,9 @@ typedef struct {
     float autoExposureMinEV,autoExposureMaxEV,exposureCompensation,adaptationToBright,adaptationToDark;
     RenderBloomMode bloomMode;
     float bloomThreshold,bloomSoftThreshold,bloomIntensity,bloomLevels,bloomFilterRadius;
+    bool ssr;
+    int ssrMaxRaySteps,ssrBinarySteps;
+    float ssrStepSize,ssrThickness,ssrMaxDistance,ssrEdgeFade;
 } RenderSettings;
 typedef struct {
     unsigned activeLights,culledLights,lightOverflow,activeShadowMaps;
@@ -49,6 +68,8 @@ typedef struct {
     float roughness, metallic, emission;
     SETexture texture, normalTexture, occlusionTexture;
     SESurfaceShader shader;
+    SETexture emissionTexture;
+    float normalScale;
 } MaterialSpec;
 typedef struct {
     Vector3 direction;
@@ -119,6 +140,11 @@ bool RenderMaterialSave(Renderer *r,SEMaterial material,const char *path,char *e
 SEMaterial RenderMaterialLoad(Renderer *r,const char *path,char *error,size_t capacity);
 SESurfaceShader RenderLoadSurfaceShader(Renderer *r,const char *path,RenderReport *report);
 bool RenderReleaseSurfaceShader(Renderer *r,SESurfaceShader shader);
+/* Optional metadata is read from <shader path>.seprops. Missing metadata is valid. */
+unsigned RenderSurfaceShaderPropertyCount(Renderer *r,SESurfaceShader shader);
+bool RenderSurfaceShaderPropertyGet(Renderer *r,SESurfaceShader shader,unsigned index,RenderShaderProperty *out);
+/* Compile first and replace atomically; failure leaves the current shader and materials active. */
+bool RenderReloadSurfaceShader(Renderer *r,SESurfaceShader shader,RenderReport *report);
 /* Screen passes execute in ascending order within each R3D stage; lower order is earlier. */
 SEScreenShader RenderLoadScreenShader(Renderer *r,const char *path,RenderScreenStage stage,int order,RenderReport *report);
 bool RenderScreenShaderSetEnabled(Renderer *r,SEScreenShader shader,bool enabled);
@@ -149,6 +175,14 @@ bool RenderProbeRelease(Renderer *r,SEProbe probe);
 void RenderBindMaterialInstance(Renderer *r,World *w,Entity e,SEMaterial material);
 void RenderModelDrawMaterial(Renderer *r,RenderModel model,SETransform transform,SEMaterial material);
 void RenderDrawGLBMaterial(Renderer *r,unsigned int asset,SETransform transform,SEMaterial material);
+/* Override only primitives using a specified GLB material index; cached asset materials stay unchanged. */
+bool RenderDrawGLBMaterialSlot(Renderer *r,unsigned int asset,unsigned materialIndex,SETransform transform,SEMaterial material);
+bool RenderDrawGLBWithMaterialSlotOverride(Renderer *r,unsigned int asset,unsigned materialIndex,SETransform transform,SEMaterial material);
+/* Override one draw-instance index in the imported scene; index order is GLB scene traversal order. */
+bool RenderDrawGLBPrimitiveMaterial(Renderer *r,unsigned int asset,unsigned primitiveIndex,SETransform transform,SEMaterial material);
+bool RenderDrawGLBWithPrimitiveOverride(Renderer *r,unsigned int asset,unsigned primitiveIndex,SETransform transform,SEMaterial material);
+/* Applies raylib filter/wrap settings to renderer or borrowed GLB texture handles. */
+bool RenderTextureSetSampling(Renderer *r,SETexture texture,TextureFilter filter,TextureWrap wrap);
 /* Dynamic scene lights; R3D's current default shader evaluates at most 8 local lights per mesh. */
 SELight RenderLightCreate(Renderer *r,bool spot,LocalLightSpec spec,int priority);
 bool RenderLightUpdate(Renderer *r,SELight light,LocalLightSpec spec,int priority);

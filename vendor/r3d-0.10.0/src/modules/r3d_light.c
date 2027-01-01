@@ -29,6 +29,8 @@
 
 struct r3d_light R3D_MOD_LIGHT;
 int R3D_LIGHT_DIR_SHADOW_SIZE = R3D_SHADOW_MAP_DIRECTIONAL_SIZE;
+int R3D_LIGHT_DIR_CASCADE_COUNT = 1;
+float R3D_LIGHT_DIR_CASCADE_SPLIT = 0.25f;
 
 // ========================================
 // CONSTANTS
@@ -220,6 +222,7 @@ static bool init_light(r3d_light_t* light, R3D_LightType type)
     };
 
     light->shadowLayer = -1;
+    light->shadowLayers[0] = light->shadowLayers[1] = -1;
     
     light->aabb.min = (Vector3) {-FLT_MAX, -FLT_MAX, -FLT_MAX};
     light->aabb.max = (Vector3) {+FLT_MAX, +FLT_MAX, +FLT_MAX};
@@ -284,45 +287,36 @@ static void update_light_shadow_state(r3d_light_t* light)
 static void update_light_dir_matrix(r3d_light_t* light, R3D_Camera camera, double aspect)
 {
     assert(light->type == R3D_LIGHT_DIR);
-
     float camNear = light->range / 1000.0f;
     float camFar = light->range;
     float camFovy = (float)camera.fovy;
     float camAspect = (float)aspect;
-
-    float farH = camFar * tanf(camFovy * (DEG2RAD * 0.5f));
-    float halfDepth = (camFar - camNear) * 0.5f;
-    float radius = sqrtf(farH * farH * (1.0f + camAspect * camAspect) + halfDepth * halfDepth);
-
     Vector3 forward = R3D_GetCameraForward(camera);
-    Vector3 frustumCenter = Vector3Add(camera.position, Vector3Scale(forward, (camNear + camFar) * 0.5f));
-
     Vector3 lightDir = Vector3Normalize(light->direction);
     float ax = fabsf(lightDir.x), ay = fabsf(lightDir.y), az = fabsf(lightDir.z);
     Vector3 up = (ax <= ay && ax <= az) ? (Vector3){1,0,0} : (ay <= az) ? (Vector3){0,1,0} : (Vector3){0,0,1};
     Vector3 lightRight = Vector3Normalize(Vector3CrossProduct(up, lightDir));
     Vector3 lightUp = Vector3CrossProduct(lightDir, lightRight);
-
-    float texelSize = (radius * 2.0f) / R3D_LIGHT_DIR_SHADOW_SIZE;
-    float cx = floorf(Vector3DotProduct(frustumCenter, lightRight) / texelSize) * texelSize;
-    float cy = floorf(Vector3DotProduct(frustumCenter, lightUp) / texelSize) * texelSize;
-    float cz = Vector3DotProduct(frustumCenter, lightDir);
-
-    Vector3 snappedCenter = Vector3Add(
-        Vector3Add(
-            Vector3Scale(lightRight, cx),
-            Vector3Scale(lightUp, cy)
-        ),
-        Vector3Scale(lightDir, cz)
-    );
-
-    const float zExtension = 100.0f; // Extent to capture objects behind the camera
-    Vector3 eye = Vector3Subtract(snappedCenter, Vector3Scale(lightDir, radius + zExtension));
-    Matrix view = MatrixLookAt(eye, snappedCenter, lightUp);
-
-    light->near = 0.0f;
-    light->far = zExtension + radius * 2.0f;
-    light->viewProj[0] = MatrixMultiply(view, MatrixOrtho(-radius, radius, -radius, radius, light->near, light->far));
+    int count = light->shadowLayers[1] >= 0 ? 2 : 1;
+    float split = fmaxf(camNear + 0.01f, fminf(camFar - 0.01f, light->cascadeSplit));
+    for (int cascade = 0; cascade < count; cascade++) {
+        float sliceNear = cascade == 0 ? camNear : split;
+        float sliceFar = cascade == 0 && count > 1 ? split : camFar;
+        float farH = sliceFar * tanf(camFovy * (DEG2RAD * 0.5f));
+        float halfDepth = (sliceFar - sliceNear) * 0.5f;
+        float radius = sqrtf(farH * farH * (1.0f + camAspect * camAspect) + halfDepth * halfDepth);
+        Vector3 center = Vector3Add(camera.position, Vector3Scale(forward, (sliceNear + sliceFar) * 0.5f));
+        float texelSize = (radius * 2.0f) / R3D_LIGHT_DIR_SHADOW_SIZE;
+        float cx = floorf(Vector3DotProduct(center, lightRight) / texelSize) * texelSize;
+        float cy = floorf(Vector3DotProduct(center, lightUp) / texelSize) * texelSize;
+        float cz = Vector3DotProduct(center, lightDir);
+        Vector3 snappedCenter = Vector3Add(Vector3Add(Vector3Scale(lightRight, cx), Vector3Scale(lightUp, cy)),Vector3Scale(lightDir, cz));
+        const float zExtension = 100.0f;
+        Vector3 eye = Vector3Subtract(snappedCenter, Vector3Scale(lightDir, radius + zExtension));
+        Matrix view = MatrixLookAt(eye, snappedCenter, lightUp);
+        light->near = 0.0f; light->far = zExtension + radius * 2.0f;
+        light->viewProj[cascade] = MatrixMultiply(view, MatrixOrtho(-radius, radius, -radius, radius, light->near, light->far));
+    }
 }
 
 static void update_light_spot_matrix(r3d_light_t* light)
@@ -388,7 +382,7 @@ static void update_light_matrix(r3d_light_t* light, R3D_Camera camera, double as
 
 static void update_light_frustum(r3d_light_t* light)
 {
-    int faceCount = (light->type == R3D_LIGHT_OMNI) ? 6 : 1;
+    int faceCount = light->type == R3D_LIGHT_OMNI ? 6 : light->type == R3D_LIGHT_DIR && light->shadowLayers[1] >= 0 ? 2 : 1;
     for (int i = 0; i < faceCount; i++) {
         light->frustum[i] = R3D_ComputeFrustum(light->viewProj[i]);
     }
@@ -534,10 +528,7 @@ void r3d_light_delete(R3D_Light index)
 
             // Release shadow layer and add to free list
             r3d_light_t* light = &R3D_MOD_LIGHT.lights[index];
-            if (light->shadowLayer >= 0) {
-                shadow_pool_release(&R3D_MOD_LIGHT.shadowPools[light->type], light->shadowLayer);
-                light->shadowLayer = -1;
-            }
+            if (light->shadowLayer >= 0) r3d_light_disable_shadows(light);
 
             r3d_light_array_t* freeLights = &R3D_MOD_LIGHT.arrays[R3D_LIGHT_ARRAY_FREE];
             freeLights->lights[freeLights->count++] = index;
@@ -619,25 +610,31 @@ bool r3d_light_iter(r3d_light_t** light, r3d_light_array_enum_t array)
 bool r3d_light_enable_shadows(r3d_light_t* light)
 {
     if (light->shadowLayer >= 0) return true;
-
-    int layer = shadow_pool_reserve(&R3D_MOD_LIGHT.shadowPools[light->type]);
-    if (layer < 0) {
-        if (!expand_shadow_array_capacity(light->type)) {
-            return false;
+    int count = light->type == R3D_LIGHT_DIR ? R3D_LIGHT_DIR_CASCADE_COUNT : 1;
+    r3d_light_shadow_pool_t* pool = &R3D_MOD_LIGHT.shadowPools[light->type];
+    for (int i = 0; i < count; i++) {
+        int layer = shadow_pool_reserve(pool);
+        if (layer < 0) {
+            if (!expand_shadow_array_capacity(light->type)) { r3d_light_disable_shadows(light); return false; }
+            layer = shadow_pool_reserve(pool);
         }
-        layer = shadow_pool_reserve(&R3D_MOD_LIGHT.shadowPools[light->type]);
+        if (layer < 0) { r3d_light_disable_shadows(light); return false; }
+        light->shadowLayers[i] = layer;
+        if (i == 0) light->shadowLayer = layer;
     }
-
+    light->cascadeSplit = light->range * R3D_LIGHT_DIR_CASCADE_SPLIT;
+    light->shadowLayer = light->shadowLayers[0];
     light->state.shadowShouldBeUpdated = true;
-    light->shadowLayer = layer;
-
     return true;
 }
 
 void r3d_light_disable_shadows(r3d_light_t* light)
 {
     if (light->shadowLayer >= 0) {
-        shadow_pool_release(&R3D_MOD_LIGHT.shadowPools[light->type], light->shadowLayer);
+        shadow_pool_release(&R3D_MOD_LIGHT.shadowPools[light->type], light->shadowLayers[0]);
+        if (light->type == R3D_LIGHT_DIR && light->shadowLayers[1] >= 0)
+            shadow_pool_release(&R3D_MOD_LIGHT.shadowPools[light->type], light->shadowLayers[1]);
+        light->shadowLayers[0] = light->shadowLayers[1] = -1;
         light->shadowLayer = -1;
     }
 }

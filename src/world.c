@@ -11,27 +11,19 @@ Slot *GetSlot(World *w,Entity e) {
     return s->used && s->generation==(e>>16) ? s : NULL;
 }
 Entity MakeId(World *w,int i) { return ((Entity)w->slots[i].generation<<16)|(unsigned)(i+1); }
-World *WorldCreateWithPhysicsWorkers(int workers) {
-    if(workers<1 || workers>8) return NULL;
-#ifndef SE_PHYSICS_BOX3D
-    if(workers!=1) return NULL;
-#endif
-    World *w=calloc(1,sizeof(*w));
-    if(w) { w->physicsWorkers=workers; w->config=PhysicsDefaults(); w->nextJoint=1; w->gravity=(Vector3){0,-9.81f,0}; for(int i=0;i<CAP;i++) w->slots[i].generation=1;
-#ifdef SE_PHYSICS_BOX3D
-        if(!BoxWorldInit(w)) { free(w); return NULL; }
-#endif
-    }
-    return w;
+bool WorldInitialize(World *w,int workers) {
+    const SEPhysicsBackend *backend=SEPhysicsBackendGet();
+    if(!w || !backend) return false;
+    memset(w,0,sizeof(*w));
+    w->physicsWorkers=workers; w->config=PhysicsDefaults(); w->nextJoint=1; w->gravity=(Vector3){0,-9.81f,0}; for(int i=0;i<CAP;i++) w->slots[i].generation=1;
+    if(!backend->initialize(w,workers)) return false;
+    return true;
 }
-World *WorldCreate(void) { return WorldCreateWithPhysicsWorkers(1); }
-void WorldDestroy(World *w) {
+void WorldShutdown(World *w) {
     if(!w) return;
-#ifdef SE_PHYSICS_BOX3D
-    BoxWorldDestroy(w);
-#endif
+    const SEPhysicsBackend *backend=SEPhysicsBackendGet();
+    if(backend) backend->shutdown(w);
     for(int i=0;i<COMPONENT_CAP;i++) { free(w->components[i].data); free(w->components[i].present); }
-    free(w);
 }
 void EntitySetVisible(World *w,Entity e,bool visible) { Slot *s=GetSlot(w,e); if(s) s->hidden=!visible; }
 void WorldGravity(World *w,Vector3 g) { if(w) w->gravity=g; }
@@ -113,7 +105,8 @@ void WorldStep(World *w,float dt) {
     if(!w || !isfinite(dt) || dt<=0) return;
     const float h=1.0f/60;
     w->accumulator+=fminf(dt,0.25f);
-    while(w->accumulator>=h) { PhysicsStep(w,h); w->accumulator-=h; }
+    const SEPhysicsBackend *backend=SEPhysicsBackendGet();
+    while(w->accumulator>=h) { backend->step(w,h); w->accumulator-=h; }
 }
 void WorldDraw(World *w) {
     if(!w) return;

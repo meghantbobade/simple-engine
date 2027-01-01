@@ -2,9 +2,10 @@
 #define SE_INTERNAL_H
 #include "se/engine.h"
 #include "raymath.h"
+#include <stdbool.h>
 #define CAP 1024
 #define COMPONENT_CAP 16
-typedef struct { char name[48]; size_t size; unsigned char *data,*present; } ComponentStore;
+typedef struct { char name[48]; size_t size; unsigned char *data,*present; unsigned schemaVersion; ComponentSerializeFn serialize; ComponentDeserializeFn deserialize; void *serializerUser; } ComponentStore;
 typedef struct {
     uint16_t generation;
     bool used, hasCharacter, grounded, hidden, sleeping, ccd, massOverride;
@@ -22,6 +23,13 @@ typedef struct {
     Vector3 localA,localB;
     float length,stiffness,damping;
 } DistanceJoint;
+typedef struct {
+    bool (*initialize)(World *,int workers);
+    void (*shutdown)(World *);
+    void (*step)(World *,float dt);
+    const char *name;
+    bool extended;
+} SEPhysicsBackend;
 struct World {
     Slot slots[CAP];
     Vector3 gravity;
@@ -39,6 +47,15 @@ struct World {
     void *physicsState;
     int physicsWorkers;
 };
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool WorldInitialize(World *,int workers);
+void WorldShutdown(World *);
+const SEPhysicsBackend *SEPhysicsBackendGet(void);
+#ifdef __cplusplus
+}
+#endif
 #ifdef SE_PHYSICS_BOX3D
 bool BoxWorldInit(World *);
 void BoxWorldDestroy(World *);
@@ -48,6 +65,7 @@ bool BoxCharacterGrounded(World *,Entity);
 bool BoxCharacterSupport(World *,Entity,Entity *,Vector3 *);
 #endif
 void ComponentsCopy(World *,Entity,Entity);
+ComponentType ComponentRegisterSerializedByName(World *,const char *,size_t,unsigned);
 Slot *GetSlot(World *,Entity);
 Entity MakeId(World *,int);
 Matrix WorldMatrix(World *,Entity);

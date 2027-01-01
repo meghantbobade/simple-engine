@@ -5,6 +5,8 @@
 
 #define MAX_CONSTRAINTS 8192
 #define EPS 0.00001f
+static bool LegacyInitialize(World *w,int workers) { (void)w; return workers==1; }
+static void LegacyShutdown(World *w) { (void)w; }
 typedef struct { Vector3 c,axis[3],half; float radius,segment; Shape shape; } Geometry;
 typedef struct { Vector3 point; float normalImpulse; Vector3 frictionImpulse; float bounce; } ContactPoint;
 typedef struct {
@@ -221,6 +223,9 @@ int PhysicsOverlapSphere(World *w,Vector3 p,float r,uint32_t mask,Entity *out,in
 }
 bool PhysicsCastSphere(World *w,Vector3 p,float r,Vector3 d,uint32_t mask,RayHit *out) {
     (void)w;(void)p;(void)r;(void)d;(void)mask;(void)out; return false;
+}
+bool PhysicsCastSphereFiltered(World *w,Vector3 p,float r,Vector3 d,PhysicsQueryFilter f,RayHit *out) {
+    (void)w;(void)p;(void)r;(void)d;(void)f;(void)out;return false;
 }
 int PhysicsOverlapSphereFiltered(World *w,Vector3 p,float r,PhysicsQueryFilter f,Entity *out,int cap) { (void)w;(void)p;(void)r;(void)f;(void)out;(void)cap;return 0; }
 int PhysicsOverlapBox(World *w,Vector3 p,Vector3 h,Vector3 rot,PhysicsQueryFilter f,Entity *out,int cap) { (void)w;(void)p;(void)h;(void)rot;(void)f;(void)out;(void)cap;return 0; }
@@ -473,6 +478,8 @@ void PhysicsStep(World *w,float dt) {
     }
     w->metrics.candidates=w->pairCount; w->metrics.contacts=w->contactCount;
 }
+static const SEPhysicsBackend LEGACY_BACKEND={LegacyInitialize,LegacyShutdown,PhysicsStep,"Legacy",false};
+const SEPhysicsBackend *SEPhysicsBackendGet(void) { return &LEGACY_BACKEND; }
 PhysicsStats PhysicsGetStats(World *w) { return w?(PhysicsStats){w->pairCount,w->contactCount}:(PhysicsStats){0}; }
 int PhysicsGetContacts(World *w,PhysicsContact *out,int cap) {
     if(!w || !out || cap<=0) return 0;

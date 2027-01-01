@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
 
 typedef struct {
     unsigned clip;
@@ -16,12 +17,12 @@ typedef struct {
     Transform *referencePose;
     R3D_AnimationTreeNode *animationNode,*addNode;
 } AdditiveLayer;
-typedef struct { int upper,lower,end; Vector3 target,pole; float weight,error; bool enabled; } IKChain;
+typedef struct { int upper,lower,end; Vector3 target,pole,endAxis,endNormal; float weight,error,endOrientationWeight; bool enabled,orientEnd; } IKChain;
 typedef struct {
     unsigned chain;
     float groundY,plantHeight,releaseHeight,maxSpeed,weight,baseWeight;
     bool locked,hasPrevious;
-    Vector3 previousModel,anchorWorld;
+    Vector3 previousModel,anchorWorld,surfaceNormal;
 } FootLock;
 
 struct SEHumanRuntime {
@@ -44,6 +45,9 @@ struct SEHumanRuntime {
     unsigned ikCount;
     FootLock footLocks[8];
     unsigned footLockCount;
+    bool phaseSync;
+    float syncPhase,syncRate;
+    unsigned syncClips[SE_BLEND2D_MAX_POINTS],syncClipCount;
 };
 
 typedef struct { Vector3 t,s; Quaternion r; } BindTRS;
@@ -73,6 +77,24 @@ static bool MapBoneName(const char *source,const R3D_Skeleton *target,
     return *targetIndex>=0;
 }
 
+static int JointRole(const char *name,int *side) {
+    char lower[128]; size_t n=strlen(name); if(n>=sizeof(lower)) n=sizeof(lower)-1;
+    for(size_t i=0;i<n;i++) lower[i]=(char)tolower((unsigned char)name[i]);
+    lower[n]=0;
+    if(side) {
+        if(strstr(lower,"left")||strstr(lower,"_l")||strstr(lower,".l")) *side=-1;
+        else if(strstr(lower,"right")||strstr(lower,"_r")||strstr(lower,".r")) *side=1;
+        else *side=0;
+    }
+    if(strstr(lower,"root")) return 1;
+    if(strstr(lower,"pelvis")||strstr(lower,"hips")||strstr(lower,"hip")) return 2;
+    if(strstr(lower,"spine")||strstr(lower,"chest")||strstr(lower,"torso")) return 3;
+    if(strstr(lower,"neck")||strstr(lower,"head")) return 4;
+    if(strstr(lower,"arm")||strstr(lower,"hand")||strstr(lower,"finger")) return 5;
+    if(strstr(lower,"leg")||strstr(lower,"thigh")||strstr(lower,"calf")||strstr(lower,"foot")||strstr(lower,"toe")) return 6;
+    return 0;
+}
+
 static void RetargetTrack3(R3D_AnimationTrack *track,BindTRS src,BindTRS dst,int property) {
     if(!track->values || track->count<=0) return;
     Vector3 *values=(Vector3*)track->values;
@@ -91,6 +113,7 @@ static void RetargetTrack3(R3D_AnimationTrack *track,BindTRS src,BindTRS dst,int
 
 static bool RetargetLibrary(SEHumanRuntime *x,const R3D_Skeleton *source,
                             const SERetargetOverride *overrides,unsigned overrideCount,
+                            const SERetargetProfile *profile,
                             SEHumanReport *report) {
     if(source->boneCount<=0 || source->boneCount>4096) {
         SetError(report,"Animation source has no usable skeleton");
@@ -98,14 +121,33 @@ static bool RetargetLibrary(SEHumanRuntime *x,const R3D_Skeleton *source,
     }
     int *map=malloc((size_t)source->boneCount*sizeof(*map));
     if(!map) { SetError(report,"Out of memory while mapping skeletons"); return false; }
+    bool *used=calloc((size_t)x->model.skeleton.boneCount,sizeof(*used));
+    if(!used) { free(map); SetError(report,"Out of memory while validating skeleton mappings"); return false; }
     for(int i=0;i<source->boneCount;i++) {
         const char *name=source->bones[i].name;
-        if(!MapBoneName(name,&x->model.skeleton,overrides,overrideCount,&map[i])) {
+        bool found=false;
+        if(profile) for(unsigned j=0;j<profile->jointCount;j++) {
+            const SERetargetJointMap *m=&profile->joints[j];
+            if(m->sourceJoint&&m->targetJoint&&strcmp(name,m->sourceJoint)==0) {
+                map[i]=R3D_GetSkeletonBoneIndex(x->model.skeleton,m->targetJoint); found=map[i]>=0; break;
+            }
+        }
+        if(!found) found=MapBoneName(name,&x->model.skeleton,overrides,overrideCount,&map[i]);
+        if(!found) {
             map[i]=-1; x->unmappedJoints++;
-        } else x->mappedJoints++;
+        } else {
+            if(used[map[i]] && report) report->duplicateTargetMappings++;
+            used[map[i]]=true; x->mappedJoints++;
+            if(profile && report) {
+                const char *targetName=x->model.skeleton.bones[map[i]].name; int sourceSide=0,targetSide=0;
+                int sourceRole=JointRole(name,&sourceSide),targetRole=JointRole(targetName,&targetSide);
+                if((sourceRole&&targetRole&&sourceRole!=targetRole)||(sourceSide&&targetSide&&sourceSide!=targetSide))
+                    report->suspiciousMappings++;
+            }
+        }
     }
     if(x->mappedJoints==0) {
-        free(map); SetError(report,"No source joints matched the target rig; add retarget overrides"); return false;
+        free(used); free(map); SetError(report,"No source joints matched the target rig; add retarget mappings"); return false;
     }
     for(int ai=0;ai<x->lib.count;ai++) {
         R3D_Animation *anim=&x->lib.animations[ai];
@@ -114,7 +156,7 @@ static bool RetargetLibrary(SEHumanRuntime *x,const R3D_Skeleton *source,
             anim->channels[ci].boneIndex<source->boneCount &&
             map[anim->channels[ci].boneIndex]>=0) kept++;
         R3D_AnimationChannel *channels=kept?calloc((size_t)kept,sizeof(*channels)):NULL;
-        if(kept && !channels) { free(map); SetError(report,"Out of memory while retargeting clips"); return false; }
+        if(kept && !channels) { free(used); free(map); SetError(report,"Out of memory while retargeting clips"); return false; }
         int out=0;
         for(int ci=0;ci<anim->channelCount;ci++) {
             R3D_AnimationChannel c=anim->channels[ci];
@@ -127,12 +169,35 @@ static bool RetargetLibrary(SEHumanRuntime *x,const R3D_Skeleton *source,
             }
             BindTRS sb=GetBindTRS(source->localBind[srcIndex]);
             BindTRS tb=GetBindTRS(x->model.skeleton.localBind[map[srcIndex]]);
+            const SERetargetJointMap *jm=NULL;
+            if(profile) for(unsigned j=0;j<profile->jointCount;j++)
+                if(profile->joints[j].sourceJoint&&strcmp(profile->joints[j].sourceJoint,source->bones[srcIndex].name)==0) { jm=&profile->joints[j]; break; }
             if(c.translation.values) RetargetTrack3(&c.translation,sb,tb,0);
+            if(c.translation.values) {
+                float scale=1.0f;
+                if(profile&&profile->sourceRoot&&strcmp(profile->sourceRoot,source->bones[srcIndex].name)==0&&profile->rootTranslationScale>0) scale=profile->rootTranslationScale;
+                else if(profile&&profile->sourcePelvis&&strcmp(profile->sourcePelvis,source->bones[srcIndex].name)==0&&profile->pelvisTranslationScale>0) scale=profile->pelvisTranslationScale;
+                Vector3 cs=jm?jm->translationScale:(Vector3){1,1,1};
+                if(fabsf(cs.x)+fabsf(cs.y)+fabsf(cs.z)<1e-8f) cs=(Vector3){1,1,1};
+                Vector3 *v=(Vector3*)c.translation.values;
+                for(int k=0;k<c.translation.count;k++) { v[k].x*=scale*cs.x; v[k].y*=scale*cs.y; v[k].z*=scale*cs.z; }
+            }
             if(c.scale.values) RetargetTrack3(&c.scale,sb,tb,1);
             if(c.rotation.values) {
                 Quaternion offset=QuaternionMultiply(tb.r,QuaternionInvert(sb.r));
                 Quaternion *values=(Quaternion*)c.rotation.values;
-                for(int k=0;k<c.rotation.count;k++) values[k]=QuaternionNormalize(QuaternionMultiply(offset,values[k]));
+                Quaternion correction=jm?jm->axisCorrection:(Quaternion){0,0,0,1};
+                float cn=correction.x*correction.x+correction.y*correction.y+correction.z*correction.z+correction.w*correction.w;
+                if(cn<1e-8f) correction=(Quaternion){0,0,0,1};
+                if(profile&&profile->sourceRoot&&strcmp(profile->sourceRoot,source->bones[srcIndex].name)==0) {
+                    Quaternion rootQ=profile->rootOrientation;
+                    float rn=rootQ.x*rootQ.x+rootQ.y*rootQ.y+rootQ.z*rootQ.z+rootQ.w*rootQ.w;
+                    if(rn<1e-8f) rootQ=(Quaternion){0,0,0,1};
+                    correction=QuaternionMultiply(correction,rootQ);
+                }
+                float qn=correction.x*correction.x+correction.y*correction.y+correction.z*correction.z+correction.w*correction.w;
+                if(qn<1e-8f) correction=(Quaternion){0,0,0,1};
+                for(int k=0;k<c.rotation.count;k++) values[k]=QuaternionNormalize(QuaternionMultiply(correction,QuaternionMultiply(offset,values[k])));
             }
             c.boneIndex=map[srcIndex];
             channels[out++]=c;
@@ -140,7 +205,7 @@ static bool RetargetLibrary(SEHumanRuntime *x,const R3D_Skeleton *source,
         free(anim->channels); anim->channels=channels; anim->channelCount=kept;
         anim->boneCount=x->model.skeleton.boneCount;
     }
-    free(map);
+    free(used); free(map);
     if(report) { report->mappedJoints=x->mappedJoints; report->unmappedJoints=x->unmappedJoints; }
     return true;
 }
@@ -271,6 +336,12 @@ static void ApplyIK(SEHumanRuntime *x) {
             ik->error=Vector3Distance(MatrixPosition(x->tree.player.modelPose[ik->end]),ik->target);
             if(ik->error<0.005f || before-ik->error<1e-5f) break;
         }
+        if(ik->orientEnd&&ik->endOrientationWeight>0) {
+            Matrix em=x->tree.player.modelPose[ik->end]; Vector3 et,es; Quaternion er;
+            MatrixDecompose(em,&et,&er,&es);
+            Vector3 currentAxis=Vector3RotateByQuaternion(Vector3Normalize(ik->endAxis),er);
+            RotateJointToward(x,ik->end,currentAxis,ik->endNormal,ik->endOrientationWeight);
+        }
     }
     if(x->ikCount) R3D_UploadAnimationPose(&x->tree.player);
 }
@@ -312,6 +383,7 @@ static R3D_AnimationTreeNode *GetBlendNode(SEHumanRuntime *x,unsigned a,unsigned
 bool se_human_runtime_blend1d(SEHumanRuntime *x,const unsigned *clips,const float *positions,
                               unsigned count,float value,bool loop,float speed) {
     if(!x || !x->valid || !clips || !positions || count<2 || count>64 || !isfinite(value)) return false;
+    x->phaseSync=false;
     for(unsigned i=0;i<count;i++) {
         if(clips[i]>=(unsigned)x->lib.count || !isfinite(positions[i])) return false;
         if(i && positions[i]<=positions[i-1]) return false;
@@ -331,6 +403,27 @@ bool se_human_runtime_blend1d(SEHumanRuntime *x,const unsigned *clips,const floa
     R3D_SetBlend2NodeParams(blend,(R3D_Blend2NodeParams){NULL,weight});
     x->baseRoot=blend;
     return ApplyLayerStack(x);
+}
+
+static bool ConfigurePhaseSync(SEHumanRuntime *x,const unsigned *clips,unsigned count,float rate) {
+    if(!x||!x->valid||!clips||!count||count>SE_BLEND2D_MAX_POINTS||!isfinite(rate)||rate<=0) return false;
+    unsigned unique[SE_BLEND2D_MAX_POINTS],uniqueCount=0;
+    for(unsigned i=0;i<count;i++) {
+        if(clips[i]>=(unsigned)x->lib.count) return false;
+        bool seen=false; for(unsigned j=0;j<uniqueCount;j++) if(unique[j]==clips[i]) seen=true;
+        if(!seen) unique[uniqueCount++]=clips[i];
+    }
+    bool same=uniqueCount==x->syncClipCount&&fabsf(rate-x->syncRate)<1e-6f;
+    for(unsigned i=0;same&&i<uniqueCount;i++) if(unique[i]!=x->syncClips[i]) same=false;
+    if(!same) x->syncPhase=0;
+    memcpy(x->syncClips,unique,uniqueCount*sizeof(*unique));
+    x->syncClipCount=uniqueCount; x->syncRate=rate;
+    x->phaseSync=true; return true;
+}
+bool se_human_runtime_blend1d_sync(SEHumanRuntime *x,const unsigned *clips,const float *positions,
+    unsigned count,float value,bool loop,float cyclesPerSecond) {
+    if(!se_human_runtime_blend1d(x,clips,positions,count,value,loop,1.0f)) return false;
+    return ConfigurePhaseSync(x,clips,count,cyclesPerSecond);
 }
 
 static bool Blend2DWeights(const SEBlendPoint2D *points,unsigned pointCount,
@@ -395,6 +488,7 @@ static R3D_AnimationTreeNode *GetBlend3Node(SEHumanRuntime *x,unsigned a,unsigne
 bool se_human_runtime_blend2d(SEHumanRuntime *x,const SEBlendPoint2D *points,unsigned pointCount,
     const SEBlendTriangle2D *triangles,unsigned triangleCount,Vector2 value,bool loop,float speed) {
     if(!x||!x->valid||!points||!triangles||!isfinite(speed)) return false;
+    x->phaseSync=false;
     float weights[SE_BLEND2D_MAX_POINTS]; unsigned ti=0;
     if(!Blend2DWeights(points,pointCount,triangles,triangleCount,value,weights,&ti)) return false;
     SEBlendTriangle2D t=triangles[ti];
@@ -418,6 +512,13 @@ bool se_human_runtime_blend2d(SEHumanRuntime *x,const SEBlendPoint2D *points,uns
     R3D_SetBlend2NodeParams(pair,(R3D_Blend2NodeParams){NULL,pairWeight});
     R3D_SetBlend2NodeParams(blend,(R3D_Blend2NodeParams){NULL,wc});
     x->baseRoot=blend; return ApplyLayerStack(x);
+}
+bool se_human_runtime_blend2d_sync(SEHumanRuntime *x,const SEBlendPoint2D *points,unsigned pointCount,
+    const SEBlendTriangle2D *triangles,unsigned triangleCount,Vector2 value,bool loop,float cyclesPerSecond) {
+    if(!se_human_runtime_blend2d(x,points,pointCount,triangles,triangleCount,value,loop,1.0f)) return false;
+    if(pointCount>SE_BLEND2D_MAX_POINTS) return false;
+    unsigned clips[SE_BLEND2D_MAX_POINTS]; for(unsigned i=0;i<pointCount;i++) clips[i]=points[i].clip;
+    return ConfigurePhaseSync(x,clips,pointCount,cyclesPerSecond);
 }
 
 int se_human_runtime_additive_layer(SEHumanRuntime *x,unsigned clip,float weight,float referenceTime,
@@ -485,7 +586,8 @@ int se_human_runtime_add_two_bone_ik(SEHumanRuntime *x,const char *upperName,con
     Vector3 a=MatrixPosition(s.modelBind[upper]),b=MatrixPosition(s.modelBind[lower]),c=MatrixPosition(s.modelBind[end]);
     if(Vector3Distance(a,b)<1e-5f||Vector3Distance(b,c)<1e-5f) return -1;
     unsigned id=x->ikCount++;
-    x->ikChains[id]=(IKChain){upper,lower,end,target,pole,fminf(1,fmaxf(0,weight)),INFINITY,true};
+    x->ikChains[id]=(IKChain){.upper=upper,.lower=lower,.end=end,.target=target,.pole=pole,
+        .weight=fminf(1,fmaxf(0,weight)),.error=INFINITY,.enabled=true};
     return (int)id;
 }
 bool se_human_runtime_set_two_bone_ik_target(SEHumanRuntime *x,unsigned chain,Vector3 target,Vector3 pole,float weight) {
@@ -495,6 +597,14 @@ bool se_human_runtime_set_two_bone_ik_target(SEHumanRuntime *x,unsigned chain,Ve
 bool se_human_runtime_set_two_bone_ik_enabled(SEHumanRuntime *x,unsigned chain,bool enabled) {
     if(!x||!x->valid||chain>=x->ikCount) return false;
     x->ikChains[chain].enabled=enabled; return true;
+}
+bool se_human_runtime_set_two_bone_ik_end_orientation(SEHumanRuntime *x,unsigned chain,
+    Vector3 localAxis,Vector3 normal,float weight) {
+    if(!x||!x->valid||chain>=x->ikCount||!FiniteVector(localAxis)||!FiniteVector(normal)||
+       Vector3LengthSqr(localAxis)<1e-8f||Vector3LengthSqr(normal)<1e-8f||!isfinite(weight)) return false;
+    IKChain *ik=&x->ikChains[chain]; ik->endAxis=Vector3Normalize(localAxis);
+    ik->endNormal=Vector3Normalize(normal); ik->endOrientationWeight=fminf(1,fmaxf(0,weight));
+    ik->orientEnd=true; return true;
 }
 unsigned se_human_runtime_ik_chain_count(const SEHumanRuntime *x) { return x&&x->valid?x->ikCount:0; }
 float se_human_runtime_ik_error(const SEHumanRuntime *x,unsigned chain) {
@@ -507,7 +617,7 @@ int se_human_runtime_add_foot_lock(SEHumanRuntime *x,unsigned chain,float ground
        releaseHeight<=plantHeight||maxSpeed<=0||weight<0||weight>1||x->footLockCount>=8) return -1;
     FootLock *f=&x->footLocks[x->footLockCount];
     *f=(FootLock){chain,groundY,plantHeight,releaseHeight,maxSpeed,weight,
-        x->ikChains[chain].weight,false,false,{0,0,0},{0,0,0}};
+        x->ikChains[chain].weight,false,false,{0,0,0},{0,0,0},{0,1,0}};
     return (int)x->footLockCount++;
 }
 static Vector3 FootToWorld(SETransform t,Vector3 p) {
@@ -531,8 +641,10 @@ void se_human_runtime_update_foot_locks(SEHumanRuntime *x,SETransform world,floa
         f->previousModel=model;f->hasPrevious=true;
         if(!f->locked&&worldFoot.y<=f->groundY+f->plantHeight&&speed<=f->maxSpeed) {
             f->locked=true;f->anchorWorld=(Vector3){worldFoot.x,f->groundY,worldFoot.z};
+            f->surfaceNormal=(Vector3){0,1,0};
+            se_human_runtime_set_two_bone_ik_end_orientation(x,f->chain,(Vector3){0,1,0},(Vector3){0,1,0},f->weight);
         } else if(f->locked&&worldFoot.y>f->groundY+f->releaseHeight) {
-            f->locked=false;ik->weight=f->baseWeight;
+            f->locked=false;ik->weight=f->baseWeight;ik->orientEnd=false;
         }
         if(f->locked) {
             ik->target=FootToModel(world,f->anchorWorld);ik->weight=f->weight;ik->enabled=true;
@@ -543,6 +655,37 @@ void se_human_runtime_update_foot_locks(SEHumanRuntime *x,SETransform world,floa
 bool se_human_runtime_foot_lock_active(const SEHumanRuntime *x,unsigned lock) {
     return x&&x->valid&&lock<x->footLockCount&&x->footLocks[lock].locked;
 }
+bool se_human_runtime_foot_lock_surface_normal(const SEHumanRuntime *x,unsigned lock,Vector3 *normal) {
+    if(!x||!x->valid||lock>=x->footLockCount||!normal||!x->footLocks[lock].locked) return false;
+    *normal=x->footLocks[lock].surfaceNormal; return true;
+}
+void se_human_runtime_update_foot_locks_world(SEHumanRuntime *x,World *world,Entity characterBody,
+    SETransform transform,float dt,float probeUp,float probeDown,uint32_t layerMask) {
+    if(!x||!x->valid||!world||!isfinite(dt)||dt<=0||probeUp<0||probeDown<=0) return;
+    if(fabsf(transform.scale.x)<1e-6f||fabsf(transform.scale.y)<1e-6f||fabsf(transform.scale.z)<1e-6f) return;
+    for(unsigned i=0;i<x->footLockCount;i++) {
+        FootLock *f=&x->footLocks[i]; IKChain *ik=&x->ikChains[f->chain];
+        Vector3 model=MatrixPosition(x->tree.player.modelPose[ik->end]);
+        Vector3 foot=FootToWorld(transform,model);
+        float speed=f->hasPrevious?Vector3Distance(model,f->previousModel)/dt:0;
+        f->previousModel=model; f->hasPrevious=true;
+        RayHit hit; PhysicsQueryFilter filter={layerMask,false,characterBody};
+        bool grounded=PhysicsCastSphereFiltered(world,Vector3Add(foot,(Vector3){0,probeUp,0}),0.015f,
+            (Vector3){0,-(probeUp+probeDown),0},filter,&hit);
+        float distance=grounded?Vector3Distance(foot,hit.point):INFINITY;
+        if(!f->locked&&grounded&&distance<=f->plantHeight&&speed<=f->maxSpeed) {
+            f->locked=true; f->anchorWorld=hit.point; f->surfaceNormal=Vector3Normalize(hit.normal);
+            Quaternion worldQ=QuaternionFromEuler(transform.rotation.x*DEG2RAD,transform.rotation.y*DEG2RAD,transform.rotation.z*DEG2RAD);
+            Vector3 modelNormal=Vector3Normalize(Vector3RotateByQuaternion(f->surfaceNormal,QuaternionInvert(worldQ)));
+            se_human_runtime_set_two_bone_ik_end_orientation(x,f->chain,(Vector3){0,1,0},
+                modelNormal,f->weight);
+        } else if(f->locked&&(!grounded||distance>f->releaseHeight)) {
+            f->locked=false; ik->weight=f->baseWeight; ik->orientEnd=false;
+        }
+        if(f->locked) { ik->target=FootToModel(transform,f->anchorWorld); ik->weight=f->weight; ik->enabled=true; }
+    }
+    ApplyIK(x);
+}
 int se_human_runtime_joint_parent(const SEHumanRuntime *x,unsigned joint) {
     return x&&x->valid&&joint<(unsigned)x->model.skeleton.boneCount?x->model.skeleton.bones[joint].parent:-1;
 }
@@ -551,10 +694,11 @@ bool se_human_runtime_get_joint_model_position(const SEHumanRuntime *x,unsigned 
     *position=MatrixPosition(x->tree.player.modelPose[joint]); return true;
 }
 
-SEHumanRuntime *se_human_runtime_load_retargeted(const char *modelPath,const char *animationPath,
-    const SERetargetOverride *overrides,unsigned overrideCount,SEHumanReport *report) {
+static SEHumanRuntime *RuntimeLoad(const char *modelPath,const char *animationPath,
+    const SERetargetOverride *overrides,unsigned overrideCount,const SERetargetProfile *profile,SEHumanReport *report) {
     if(report) *report=(SEHumanReport){0};
-    if(!modelPath || !animationPath || (overrideCount && !overrides)) {
+    if(!modelPath || !animationPath || (overrideCount && !overrides) ||
+       (profile && profile->jointCount && !profile->joints)) {
         SetError(report,"Model path, animation path, and valid override list are required"); return NULL;
     }
     SEHumanRuntime *x=calloc(1,sizeof(*x));
@@ -570,7 +714,7 @@ SEHumanRuntime *se_human_runtime_load_retargeted(const char *modelPath,const cha
     if(x->lib.count<=0 || x->lib.count>256) {
         R3D_UnloadSkeleton(source); SetError(report,"Animation file has no supported clips or exceeds 256 clips"); goto fail;
     }
-    if(!RetargetLibrary(x,&source,overrides,overrideCount,report)) { R3D_UnloadSkeleton(source); goto fail; }
+    if(!RetargetLibrary(x,&source,overrides,overrideCount,profile,report)) { R3D_UnloadSkeleton(source); goto fail; }
     R3D_UnloadSkeleton(source);
     if(!BuildTree(x,report)) goto fail;
     x->valid=true;
@@ -584,6 +728,16 @@ SEHumanRuntime *se_human_runtime_load_retargeted(const char *modelPath,const cha
 fail:
     se_human_runtime_release(x);
     return NULL;
+}
+
+SEHumanRuntime *se_human_runtime_load_retargeted(const char *modelPath,const char *animationPath,
+    const SERetargetOverride *overrides,unsigned overrideCount,SEHumanReport *report) {
+    return RuntimeLoad(modelPath,animationPath,overrides,overrideCount,NULL,report);
+}
+SEHumanRuntime *se_human_runtime_load_with_profile(const char *modelPath,const char *animationPath,
+    const SERetargetProfile *profile,SEHumanReport *report) {
+    if(!profile) { if(report) { *report=(SEHumanReport){0}; SetError(report,"Retarget profile is required"); } return NULL; }
+    return RuntimeLoad(modelPath,animationPath,NULL,0,profile,report);
 }
 
 SEHumanRuntime *se_human_runtime_load(const char *path,SEHumanReport *report) {
@@ -612,6 +766,7 @@ const char *se_human_runtime_joint_name(const SEHumanRuntime *x,unsigned i) {
 }
 bool se_human_runtime_play(SEHumanRuntime *x,unsigned i,bool loop,float speed) {
     if(!x||!x->valid||i>=(unsigned)x->lib.count) return false;
+    x->phaseSync=false;
     R3D_AnimationNodeParams a=R3D_GetAnimationNodeParams(x->clips[i]);
     a.state.loop=loop; a.state.speed=speed; a.state.play=true; a.state.currentTime=0;
     R3D_SetAnimationNodeParams(x->clips[i],a);
@@ -620,6 +775,7 @@ bool se_human_runtime_play(SEHumanRuntime *x,unsigned i,bool loop,float speed) {
 }
 bool se_human_runtime_crossfade(SEHumanRuntime *x,unsigned i,float seconds,bool loop,float speed) {
     if(!x||!x->valid||i>=(unsigned)x->lib.count) return false;
+    x->phaseSync=false;
     R3D_AnimationNodeParams a=R3D_GetAnimationNodeParams(x->clips[i]);
     a.state.loop=loop; a.state.speed=speed; a.state.play=true; a.state.currentTime=0;
     R3D_SetAnimationNodeParams(x->clips[i],a);
@@ -628,9 +784,21 @@ bool se_human_runtime_crossfade(SEHumanRuntime *x,unsigned i,float seconds,bool 
 }
 void se_human_runtime_update(SEHumanRuntime *x,float dt) {
     if(!x||!x->valid) return;
+    if(x->phaseSync&&isfinite(dt)&&dt>0) {
+        for(unsigned i=0;i<x->syncClipCount;i++) {
+            unsigned clip=x->syncClips[i]; R3D_Animation *a=&x->lib.animations[clip];
+            float duration=a->ticksPerSecond>1e-8f?a->duration/a->ticksPerSecond:0;
+            if(duration<=1e-8f) continue;
+            R3D_AnimationNodeParams p=R3D_GetAnimationNodeParams(x->clips[clip]);
+            p.state.currentTime=fmodf(x->syncPhase,1.0f)*duration;
+            p.state.speed=x->syncRate*duration; p.state.loop=true; p.state.play=true;
+            R3D_SetAnimationNodeParams(x->clips[clip],p);
+        }
+    }
     x->rootDelta=(Transform){0};
     if(x->rootEnabled) R3D_UpdateAnimationTreeEx(&x->tree,dt,&x->rootDelta,NULL);
     else R3D_UpdateAnimationTree(&x->tree,dt);
+    if(x->phaseSync&&isfinite(dt)&&dt>0) x->syncPhase=fmodf(x->syncPhase+x->syncRate*dt,1.0f);
     ApplyIK(x);
 }
 void se_human_runtime_draw(SEHumanRuntime *x,SETransform t) {
@@ -668,6 +836,32 @@ bool se_human_runtime_apply_root_motion(SEHumanRuntime *x,World *world,Entity en
     x->rootDelta=(Transform){0};
     return true;
 }
+bool se_human_runtime_apply_root_motion_capsule(SEHumanRuntime *x,World *world,Entity entityId,
+    float radius,float halfSegment,Vector3 localCenter,Vector3 localAxis,uint32_t layerMask) {
+    if(!x||!x->valid||!x->rootEnabled||!world||!entityId||!PhysicsIsKinematic(world,entityId)||
+       !isfinite(radius)||!isfinite(halfSegment)||radius<=0||halfSegment<0) return false;
+    SETransform current=transform.local(world,entityId);
+    Quaternion q=QuaternionFromEuler(current.rotation.x*DEG2RAD,current.rotation.y*DEG2RAD,current.rotation.z*DEG2RAD);
+    Vector3 move=Vector3RotateByQuaternion(Vector3Multiply(x->rootDelta.translation,current.scale),q);
+    Vector3 center=Vector3Add(current.position,Vector3RotateByQuaternion(Vector3Multiply(localCenter,current.scale),q));
+    Vector3 axis=Vector3Normalize(Vector3RotateByQuaternion(localAxis,q));
+    PhysicsQueryFilter filter={layerMask,false,entityId}; RayHit hit;
+    Vector3 accepted=move;
+    if(Vector3Length(move)>1e-6f&&PhysicsCastCapsule(world,center,radius,halfSegment,axis,move,filter,&hit)) {
+        float len=Vector3Length(move),travel=fmaxf(0.0f,hit.distance-0.002f);
+        accepted=Vector3Scale(move,fminf(1.0f,travel/len));
+        Vector3 remainder=Vector3Subtract(move,accepted);
+        Vector3 slide=Vector3Subtract(remainder,Vector3Scale(hit.normal,Vector3DotProduct(remainder,hit.normal)));
+        Vector3 slidCenter=Vector3Add(center,accepted);
+        if(Vector3Length(slide)>1e-5f&&!PhysicsCastCapsule(world,slidCenter,radius,halfSegment,axis,slide,filter,&hit))
+            accepted=Vector3Add(accepted,slide);
+    }
+    current.position=Vector3Add(current.position,accepted);
+    Quaternion dq=x->rootDelta.rotation; float qlen=dq.x*dq.x+dq.y*dq.y+dq.z*dq.z+dq.w*dq.w;
+    if(qlen>1e-10f) current.rotation=Vector3Scale(QuaternionToEuler(QuaternionNormalize(QuaternionMultiply(q,QuaternionNormalize(dq)))),RAD2DEG);
+    if(!transform.set(world,entityId,current)) return false;
+    x->rootDelta=(Transform){0}; return true;
+}
 void se_human_runtime_set_event_callback(SEHumanRuntime *x,SEHumanAnimationEvent cb,void *u) {
     if(!x||!x->valid) return;
     x->event=cb; x->eventData=u; x->tree.player.eventCallback=RuntimeEvent; x->tree.player.eventUserData=x;
@@ -675,8 +869,8 @@ void se_human_runtime_set_event_callback(SEHumanRuntime *x,SEHumanAnimationEvent
 
 typedef struct {
     char name[32],parameter[32],parameterY[32];
-    bool blend,blend2d,loop;
-    float speed;
+    bool blend,blend2d,loop,phaseSync;
+    float speed,syncRate;
     unsigned clipCount,clips[64];
     float positions[64];
     SEBlendPoint2D points[SE_BLEND2D_MAX_POINTS];
@@ -713,12 +907,14 @@ static bool GraphApplyState(SEHumanGraph *g,unsigned index,float fade,bool first
     if(!g||index>=g->stateCount) return false;
     GraphState *s=&g->states[index];
     g->active=index; g->started=true;
-    if(s->blend) return se_human_runtime_blend1d(g->runtime,s->clips,s->positions,s->clipCount,
+    if(s->blend) return s->phaseSync?se_human_runtime_blend1d_sync(g->runtime,s->clips,s->positions,s->clipCount,
+        g->params[GraphParamIndex(g,s->parameter)].value,s->loop,s->syncRate):se_human_runtime_blend1d(g->runtime,s->clips,s->positions,s->clipCount,
         g->params[GraphParamIndex(g,s->parameter)].value,s->loop,s->speed);
     if(s->blend2d) {
         int px=GraphParamIndex(g,s->parameter),py=GraphParamIndex(g,s->parameterY);
         if(px<0||py<0)return false;
-        return se_human_runtime_blend2d(g->runtime,s->points,s->clipCount,s->triangles,
+        return s->phaseSync?se_human_runtime_blend2d_sync(g->runtime,s->points,s->clipCount,s->triangles,
+            s->triangleCount,(Vector2){g->params[px].value,g->params[py].value},s->loop,s->syncRate):se_human_runtime_blend2d(g->runtime,s->points,s->clipCount,s->triangles,
             s->triangleCount,(Vector2){g->params[px].value,g->params[py].value},s->loop,s->speed);
     }
     return first?se_human_runtime_play(g->runtime,s->clips[0],s->loop,s->speed):
@@ -779,6 +975,11 @@ bool se_human_graph_add_transition(SEHumanGraph *g,const char *from,const char *
     t->from=(unsigned)a; t->to=(unsigned)b; snprintf(t->parameter,sizeof(t->parameter),"%s",parameter);
     t->compare=compare; t->value=value; t->fade=fmaxf(0,fade); return true;
 }
+bool se_human_graph_set_state_phase_sync(SEHumanGraph *g,const char *name,bool enabled,float rate) {
+    int i=GraphStateIndex(g,name); if(i<0||!isfinite(rate)||rate<=0) return false;
+    GraphState *s=&g->states[i]; if(!s->blend&&!s->blend2d) return false;
+    s->phaseSync=enabled; s->syncRate=rate; return true;
+}
 bool se_human_graph_set_float(SEHumanGraph *g,const char *name,float value) {
     if(!g||!name||!isfinite(value)) return false;
     int i=GraphParamIndex(g,name);
@@ -809,10 +1010,78 @@ void se_human_graph_update(SEHumanGraph *g) {
         if(pass) { GraphApplyState(g,t->to,t->fade,false); break; }
     }
     GraphState *s=&g->states[g->active];
-    if(s->blend) { int pi=GraphParamIndex(g,s->parameter); if(pi>=0)
-        se_human_runtime_blend1d(g->runtime,s->clips,s->positions,s->clipCount,g->params[pi].value,s->loop,s->speed); }
+    if(s->blend) { int pi=GraphParamIndex(g,s->parameter); if(pi>=0) {
+        if(s->phaseSync) se_human_runtime_blend1d_sync(g->runtime,s->clips,s->positions,s->clipCount,g->params[pi].value,s->loop,s->syncRate);
+        else se_human_runtime_blend1d(g->runtime,s->clips,s->positions,s->clipCount,g->params[pi].value,s->loop,s->speed); } }
     else if(s->blend2d) { int px=GraphParamIndex(g,s->parameter),py=GraphParamIndex(g,s->parameterY);
-        if(px>=0&&py>=0) se_human_runtime_blend2d(g->runtime,s->points,s->clipCount,s->triangles,s->triangleCount,
-            (Vector2){g->params[px].value,g->params[py].value},s->loop,s->speed); }
+        if(px>=0&&py>=0) {
+            if(s->phaseSync) se_human_runtime_blend2d_sync(g->runtime,s->points,s->clipCount,s->triangles,s->triangleCount,(Vector2){g->params[px].value,g->params[py].value},s->loop,s->syncRate);
+            else se_human_runtime_blend2d(g->runtime,s->points,s->clipCount,s->triangles,s->triangleCount,(Vector2){g->params[px].value,g->params[py].value},s->loop,s->speed); } }
 }
 const char *se_human_graph_active_state(const SEHumanGraph *g) { return g&&g->started?g->states[g->active].name:NULL; }
+
+bool se_human_graph_save(const SEHumanGraph *g,const char *path) {
+    if(!g||!path||!*path) return false;
+    FILE *f=fopen(path,"wb"); if(!f) return false;
+    bool ok=fprintf(f,"SEGRAPH 2\nPARAMS %u\n",g->paramCount)>0;
+    for(unsigned i=0;ok&&i<g->paramCount;i++) ok=fprintf(f,"P %s %.9g\n",g->params[i].name,g->params[i].value)>0;
+    if(ok) ok=fprintf(f,"STATES %u\n",g->stateCount)>0;
+    for(unsigned i=0;ok&&i<g->stateCount;i++) {
+        const GraphState *s=&g->states[i];
+        if(s->blend) {
+            ok=fprintf(f,"B1 %s %s %u %u %.9g %u %.9g\n",s->name,s->parameter,s->clipCount,s->loop?1:0,s->speed,s->phaseSync?1:0,s->syncRate)>0;
+            for(unsigned j=0;ok&&j<s->clipCount;j++) ok=fprintf(f,"%u %.9g\n",s->clips[j],s->positions[j])>0;
+        } else if(s->blend2d) {
+            ok=fprintf(f,"B2 %s %s %s %u %u %u %.9g %u %.9g\n",s->name,s->parameter,s->parameterY,s->clipCount,s->triangleCount,s->loop?1:0,s->speed,s->phaseSync?1:0,s->syncRate)>0;
+            for(unsigned j=0;ok&&j<s->clipCount;j++) ok=fprintf(f,"%u %.9g %.9g\n",s->points[j].clip,s->points[j].position.x,s->points[j].position.y)>0;
+            for(unsigned j=0;ok&&j<s->triangleCount;j++) ok=fprintf(f,"%u %u %u\n",s->triangles[j].a,s->triangles[j].b,s->triangles[j].c)>0;
+        } else ok=fprintf(f,"C %s %u %u %.9g\n",s->name,s->clips[0],s->loop?1:0,s->speed)>0;
+    }
+    if(ok) ok=fprintf(f,"TRANSITIONS %u\n",g->transitionCount)>0;
+    for(unsigned i=0;ok&&i<g->transitionCount;i++) {
+        const GraphTransition *t=&g->transitions[i];
+        ok=fprintf(f,"T %s %s %s %u %.9g %.9g\n",g->states[t->from].name,g->states[t->to].name,
+            t->parameter,(unsigned)t->compare,t->value,t->fade)>0;
+    }
+    if(ok) ok=fprintf(f,"ACTIVE %s\n",g->started?g->states[g->active].name:"-")>0;
+    if(fclose(f)!=0) ok=false;
+    return ok;
+}
+
+SEHumanGraph *se_human_graph_load(SEHumanRuntime *runtime,const char *path) {
+    if(!runtime||!path||!*path) return NULL;
+    FILE *f=fopen(path,"rb"); if(!f) return NULL;
+    char tag[32],name[32],p[32],py[32],active[32]; unsigned version,count,loop,clip,triCount,cmp; float value,speed,fade;
+    SEHumanGraph *g=NULL;
+    if(fscanf(f,"%31s %u",tag,&version)!=2||strcmp(tag,"SEGRAPH")||version!=2) goto bad;
+    g=se_human_graph_create(runtime); if(!g) goto bad;
+    if(fscanf(f,"%31s %u",tag,&count)!=2||strcmp(tag,"PARAMS")||count>32) goto bad;
+    for(unsigned i=0;i<count;i++) if(fscanf(f,"%31s %31s %f",tag,name,&value)!=3||strcmp(tag,"P")||!se_human_graph_set_float(g,name,value)) goto bad;
+    if(fscanf(f,"%31s %u",tag,&count)!=2||strcmp(tag,"STATES")||count>32) goto bad;
+    for(unsigned i=0;i<count;i++) {
+        if(fscanf(f,"%31s",tag)!=1) goto bad;
+        if(!strcmp(tag,"C")) {
+            if(fscanf(f,"%31s %u %u %f",name,&clip,&loop,&speed)!=4||se_human_graph_add_clip_state(g,name,clip,loop!=0,speed)<0) goto bad;
+        } else if(!strcmp(tag,"B1")) {
+            unsigned n,sync; float rate; if(fscanf(f,"%31s %31s %u %u %f %u %f",name,p,&n,&loop,&speed,&sync,&rate)!=7||n<2||n>64) goto bad;
+            unsigned clips[64]; float positions[64];
+            for(unsigned j=0;j<n;j++) if(fscanf(f,"%u %f",&clips[j],&positions[j])!=2) goto bad;
+            if(se_human_graph_add_blend1d_state(g,name,p,clips,positions,n,loop!=0,speed)<0|| (sync&&!se_human_graph_set_state_phase_sync(g,name,true,rate))) goto bad;
+        } else if(!strcmp(tag,"B2")) {
+            unsigned n,sync; if(fscanf(f,"%31s %31s %31s %u %u %u %f %u %f",name,p,py,&n,&triCount,&loop,&speed,&sync,&fade)!=9||n<3||n>SE_BLEND2D_MAX_POINTS||triCount<1||triCount>SE_BLEND2D_MAX_TRIANGLES) goto bad;
+            SEBlendPoint2D pts[SE_BLEND2D_MAX_POINTS]; SEBlendTriangle2D tris[SE_BLEND2D_MAX_TRIANGLES];
+            for(unsigned j=0;j<n;j++) if(fscanf(f,"%u %f %f",&pts[j].clip,&pts[j].position.x,&pts[j].position.y)!=3) goto bad;
+            for(unsigned j=0;j<triCount;j++) if(fscanf(f,"%u %u %u",&tris[j].a,&tris[j].b,&tris[j].c)!=3) goto bad;
+            if(se_human_graph_add_blend2d_state(g,name,p,py,pts,n,tris,triCount,loop!=0,speed)<0|| (sync&&!se_human_graph_set_state_phase_sync(g,name,true,fade))) goto bad;
+        } else goto bad;
+    }
+    if(fscanf(f,"%31s %u",tag,&count)!=2||strcmp(tag,"TRANSITIONS")||count>64) goto bad;
+    for(unsigned i=0;i<count;i++) if(fscanf(f,"%31s %31s %31s %31s %u %f %f",tag,name,p,py,&cmp,&value,&fade)!=7||strcmp(tag,"T")||cmp>SE_ANIM_PARAM_NOT_EQUAL||!se_human_graph_add_transition(g,name,p,py,(SEAnimParamCompare)cmp,value,fade)) goto bad;
+    if(fscanf(f,"%31s %31s",tag,active)!=2||strcmp(tag,"ACTIVE")) goto bad;
+    if(strcmp(active,"-")&& !se_human_graph_start(g,active,0)) goto bad;
+    fclose(f); return g;
+bad:
+    if(f) fclose(f);
+    se_human_graph_release(g);
+    return NULL;
+}

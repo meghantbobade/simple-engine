@@ -1,0 +1,4 @@
+vec3 u_rim_color Rim_Color 0.15 0.8 1 0 0 0 0 0 1 1 1 0 range
+vec3 u_view_position View_Position 0 2.5 6 0 -10000 -10000 -10000 -10000 10000 10000 10000 0 norange
+float u_rim_power Rim_Power 3 0 0 0 0.2 0 0 0 8 0 0 0 range
+float u_rim_strength Rim_Strength 1.25 0 0 0 0 0 0 0 5 0 0 0 range
